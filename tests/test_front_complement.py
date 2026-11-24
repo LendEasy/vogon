@@ -14,8 +14,8 @@ import pytest
 from vogon.gateway.settings import settings
 from vogon.gateway.transport import front_moves
 from vogon.gateway.transport.front_guard import BEAT_MAX_WORDS, guard
-from vogon.gateway.transport.front_moves import MOVES, NO_LOOKUP, FrontRead
-from vogon.gateway.transport.front_pick import BEAT, COURTESY, LOOKUP, REPEAT, SILENCE, Pick, pick
+from vogon.gateway.transport.front_moves import MOVES, FrontRead
+from vogon.gateway.transport.front_pick import LOOKUP, SILENCE, Pick, pick
 from vogon.gateway.transport.front_source import FrontConfig, FrontModelSource
 
 # The collections front artifact — the domain's file, not the gateway's. The
@@ -34,7 +34,7 @@ def _artifact() -> FrontConfig:
     return cfg
 
 TIERS = {"beat": ["One moment."],
-         "lookup": ["Let me pull that up for you, one moment."],
+         "lookup": ["Let me pull that up for you."],
          "courtesy": ["Thanks for letting me know."],
          "repeat": ["Sorry about that."]}
 FIRST = lambda key, pool: pool[0]          # noqa: E731 — deterministic rotation
@@ -44,107 +44,58 @@ def _pick(read, has_spoken=True):
     return pick(read, TIERS, FIRST, has_spoken=has_spoken)
 
 
-class TestContradiction:
-    """A look-up line must never precede a move that is about to deny,
-    correct, or read back — 30 of the 204 desk lines open with a REFUSAL,
-    the single largest class."""
+class TestWhatTheReadEarns:
+    """The read picks silence or a look-up line, from three facts about the
+    caller's line. It is no longer asked how the desk's answer will open
+    (decision 2026-11-24): on the live calls that guess put "Let me find that
+    for you." after "No, I'm not paying today." and "Sorry about that." after
+    "Hello?", and its short line played in front of answers already on the way
+    (47 of 57 scored fillers)."""
 
-    @pytest.mark.parametrize("move", sorted(NO_LOOKUP))
-    def test_only_a_beat_precedes_a_denial(self, move):
-        got = _pick(FrontRead(move, 0.9))
-        assert got.tier == BEAT, f"{move} got {got.tier}"
+    def test_a_confident_lookup_question_earns_a_lookup_line(self):
+        got = _pick(FrontRead("UNSURE", 0.0, {"needs_lookup": 0.93}))
+        assert got.tier == LOOKUP and got.text in TIERS["lookup"]
+        assert got.reason == "rider:needs_lookup"
 
-    @pytest.mark.parametrize("move", ["FIGURE", "EXPLANATION", "OFFER"])
-    def test_only_a_genuine_go_and_look_earns_a_lookup(self, move):
-        assert _pick(FrontRead(move, 0.9)).tier == LOOKUP
+    @pytest.mark.parametrize("probability", [0.0, 0.5, 0.79])
+    def test_anything_short_of_confident_picks_nothing(self, probability):
+        got = _pick(FrontRead("FIGURE", 0.99, {"needs_lookup": probability}))
+        assert got.tier == SILENCE and got.reason == "no_line"
 
-    @pytest.mark.parametrize("move", ["ASSENT", "DONE", "THANKS", "SYMPATHY",
-                                      "PRESENCE", "PROCEDURE"])
-    def test_every_other_speaking_move_gets_a_beat(self, move):
-        """Measured on 213 recorded turns: allowing a look-up outside
-        NO_LOOKUP produced 9 contradictions, 8 of them predicted ASSENT —
-        which preceded ASSENT 14 times, READBACK 13, FIGURE 12 and REFUSAL 7,
-        so it says nothing about the desk. Allow-listing took contradictions
-        to zero at the same speak rate."""
-        assert _pick(FrontRead(move, 0.9)).tier == BEAT
+    @pytest.mark.parametrize("move", MOVES)
+    def test_the_predicted_move_changes_nothing(self, move):
+        """The live miss, pinned: a refusal read as OFFER used to earn a look-up line."""
+        assert _pick(FrontRead(move, 0.99)).tier == SILENCE
+        assert _pick(FrontRead(move, 0.99, {"needs_lookup": 0.9})).tier == LOOKUP
 
-    def test_every_move_is_handled(self):
-        for m in MOVES:
-            assert _pick(FrontRead(m, 0.9)).tier in {SILENCE, BEAT, LOOKUP, COURTESY}
+    @pytest.mark.parametrize("rider", ["repeat_request", "not_the_borrower", "plain_answer",
+                                       "identity_data", "unintelligible"])
+    def test_the_retired_riders_pick_nothing(self, rider):
+        """No apology for a caller who said "Hello?", no thank-you, no short line."""
+        got = _pick(FrontRead("FIGURE", 0.9, {rider: 0.95}))
+        assert got.tier == SILENCE and got.text == ""
 
+    def test_distress_defers_to_the_desk_even_over_a_question(self):
+        """The desk opens with SYMPATHY or THANKS on 12 of the 20 hardship lines,
+        so anything said here duplicates more often than it lands."""
+        got = _pick(FrontRead("OFFER", 0.9, {"distress": 0.9, "needs_lookup": 0.95}))
+        assert got.tier == SILENCE and got.reason == "rider:distress_defers_to_desk"
 
-class TestSilence:
-    def test_an_unsure_read_says_nothing(self):
-        assert _pick(FrontRead("UNSURE", 0.99)).tier == SILENCE
+    def test_a_goodbye_is_silent_even_with_a_question_in_it(self):
+        got = _pick(FrontRead("THANKS", 0.9, {"closing": 0.9, "needs_lookup": 0.95}))
+        assert got.tier == SILENCE and got.reason == "rider:closing"
 
-    def test_a_low_confidence_read_says_nothing(self):
-        """Mispredicting the move is how a contradiction happens, so the
-        floor is a floor, not a tiebreak."""
-        assert _pick(FrontRead("FIGURE", 0.1)).tier == SILENCE
-
-    @pytest.mark.parametrize("rider", ["identity_data", "unintelligible"])
-    def test_the_silent_classes(self, rider):
-        assert _pick(FrontRead("FIGURE", 0.9, {rider: 0.9})).tier == SILENCE
-
-    def test_distress_defers_to_the_desk(self):
-        """The survey's sharpest finding: the desk opens with SYMPATHY or
-        THANKS on 12 of the 20 hardship lines, so anything warm here
-        duplicates more often than it lands."""
-        assert _pick(FrontRead("OFFER", 0.9, {"distress": 0.9})).tier == SILENCE
-
-    def test_a_wrong_distress_answer_costs_silence_not_a_double(self):
-        assert not _pick(FrontRead("FIGURE", 0.9, {"distress": 0.8})).text
-
-
-class TestCourtesy:
-    def test_a_stranger_gets_a_courtesy(self):
-        """Safe because the wrong-party lines open PROCEDURE, ASSENT or
-        REFUSAL — never with a thank-you."""
-        got = _pick(FrontRead("PROCEDURE", 0.9, {"not_the_borrower": 0.9}))
-        assert got.tier == COURTESY
-
-    def test_identity_data_outranks_courtesy(self):
-        got = _pick(FrontRead("PROCEDURE", 0.9,
-                              {"not_the_borrower": 0.9, "identity_data": 0.9}))
+    def test_no_lookup_list_means_no_line(self):
+        got = pick(FrontRead("FIGURE", 0.9, {"needs_lookup": 0.95}), {}, FIRST)
         assert got.tier == SILENCE
-
-
-class TestRepeat:
-    """The caller missed what we said: an acknowledgement ONLY. The desk
-    re-delivers the content. Two live phone-path calls (2026-09-24) showed why
-    the gateway must not replay: the desk already re-delivers, so the caller
-    heard the figures twice, and on a cut-off line the replay kept the END of
-    the missed text and skipped the required notice where the caller had lost
-    us — then that replay was cut short, and the desk's correct version was
-    suppressed behind it, so the notice was never heard."""
-
-    def test_a_repeat_request_gets_an_acknowledgement(self):
-        got = _pick(FrontRead("FIGURE", 0.9, {"repeat_request": 0.9}))
-        assert got.tier == REPEAT and got.text == "Sorry about that."
-
-    def test_the_acknowledgement_carries_no_content(self):
-        """Nothing of what was said comes back from the gateway — no figure,
-        no notice, no sentence of the desk's line."""
-        got = _pick(FrontRead("FIGURE", 0.9, {"repeat_request": 0.9}))
-        assert got.text in TIERS["repeat"]
-        assert "$" not in got.text and len(got.text.split()) <= 4
-
-    def test_nothing_said_yet_means_nothing_to_acknowledge(self):
-        got = _pick(FrontRead("FIGURE", 0.9, {"repeat_request": 0.9}), has_spoken=False)
-        assert got.tier == SILENCE and got.reason.startswith("rider:")
-
-    def test_it_outranks_the_rest_of_the_ladder(self):
-        got = _pick(FrontRead("REFUSAL", 0.9,
-                              {"repeat_request": 0.9, "plain_answer": 0.9}))
-        assert got.tier == REPEAT
 
 
 class TestArtifactPools:
     def test_the_shipped_pools_load_and_lint(self):
         cfg = _artifact()
-        for kind in ("beat", "lookup", "courtesy"):
-            assert cfg.tiers.get(kind), f"{kind} pool refused by the guard at load"
-        assert cfg.tiers.get("repeat"), "the acknowledgement pool refused by the guard"
+        assert list(cfg.tiers) == ["lookup"], "the read picks from one list"
+        assert cfg.tiers["lookup"], "the look-up list was refused by the guard at load"
+        assert set(cfg.move_riders) == {"distress", "closing", "needs_lookup"}
         assert cfg.can_read_moves, "the jev engine needs criteria and pools"
 
     def test_every_shipped_line_passes_the_guard(self):
@@ -216,44 +167,20 @@ class TestDistressLatch:
         assert got.tier == SILENCE and got.reason == "rider:distress_defers_to_desk"
 
 
-class TestPlainAnswer:
-    """A plain answer owes nothing: the caller answered what was asked and the
-    desk simply carries on. Predicting the desk's move cannot see this —
-    after a plain answer the desk does PROCEDURE, which used to earn a
-    look-up. On a real call that turned "Yeah. This is John speaking." into
-    "Let me check that for you now.", which collided with the desk's own line
-    and drew the silence ladder on top of it."""
-
-    def test_a_plain_answer_says_nothing(self):
-        got = _pick(FrontRead("PROCEDURE", 0.95, {"plain_answer": 0.94}))
-        assert got.tier == SILENCE and got.reason == "rider:plain_answer"
-
-    def test_it_outranks_every_speaking_tier(self):
-        for move in ("FIGURE", "OFFER", "EXPLANATION", "ASSENT", "DONE"):
-            assert _pick(FrontRead(move, 0.95, {"plain_answer": 0.9})).tier == SILENCE
-
-    def test_a_repeat_request_still_wins(self):
-        """They are telling us the delivery failed, not answering."""
-        got = _pick(FrontRead("FIGURE", 0.9,
-                              {"plain_answer": 0.9, "repeat_request": 0.9}))
-        assert got.tier == REPEAT
-
-    def test_procedure_no_longer_earns_a_lookup(self):
-        """A verification step needs no look-up in front of it."""
-        assert _pick(FrontRead("PROCEDURE", 0.95)).tier == BEAT
-
-
-class TestReasonedSilenceIsAbsolute:
-    """Two kinds of quiet. A rider fired means we KNOW to be quiet and no beat
-    may play over it; an unsure read means we do not know, and there a beat
-    still beats dead air.
+class TestOnlyDistressAndAGoodbyeAreLeftInSilence:
+    """The hold's beat is a safety net on time alone (user decision
+    2026-11-24, call 27138bcc: "They can contact me by phone" was read as a
+    plain answer, the desk took about six seconds, and nothing was said).
+    A read that picks no line — a plain answer, identity data, an unsure
+    read — still gets the beat at the hold's deadline. A caller in distress
+    is left in silence, for the desk's own acknowledgement, and so is a
+    goodbye: the 2026-11-24 live calls answered "That's all. Goodbye." with
+    "Bear with me." while the net covered closings too.
 
     These drive the REAL path — prime() -> _read_and_pick() -> hold_line() —
     with only the Jev read stubbed. The first version of this test set
     _deliberate_silence by hand, so it passed while a __bool__ override on
-    Pick made every silent pick lose its reason and the flag was never set.
-    A live phone-path call caught it: "Yes, that's fine." -> silent ->
-    "Taking a look." played anyway."""
+    Pick made every silent pick lose its reason."""
 
     def _run(self, monkeypatch, read):
         monkeypatch.setattr(settings, "front_engine", "jev")
@@ -270,15 +197,32 @@ class TestReasonedSilenceIsAbsolute:
             return await src.hold_line(0.2, 0.3)
         return src, asyncio.run(go())
 
-    def test_a_plain_answer_plays_no_beat_through_the_real_path(self, monkeypatch):
-        src, got = self._run(monkeypatch, FrontRead("PROCEDURE", 0.92, {"plain_answer": 0.95}))
-        assert got == ("", ""), "a reasoned silence must not get the hold's beat"
-        assert src._deliberate_silence is True
-        assert src.metrics.get("front_silent_on_purpose") == 1
+    @pytest.mark.parametrize("rider", ["plain_answer", "identity_data", "unintelligible"])
+    def test_a_silent_read_still_gets_the_beat_when_the_desk_is_slow(self, monkeypatch, rider):
+        src, got = self._run(monkeypatch, FrontRead("PROCEDURE", 0.92, {rider: 0.95}))
+        text, audio_id = got
+        assert text in src._cfg.beats["hold"] and audio_id.startswith("front-"), \
+            "no line fits is not a reason to leave the caller in silence"
+        assert src._deliberate_silence is False
 
     def test_distress_plays_no_beat_through_the_real_path(self, monkeypatch):
         src, got = self._run(monkeypatch, FrontRead("SYMPATHY", 0.9, {"distress": 0.9}))
         assert got == ("", "")
+        assert src._deliberate_silence is True
+        assert src.metrics.get("front_silent_on_purpose") == 1
+
+    def test_a_goodbye_plays_no_beat_through_the_real_path(self, monkeypatch):
+        src, got = self._run(monkeypatch, FrontRead("THANKS", 0.9, {"closing": 0.9}))
+        assert got == ("", "")
+        assert src._deliberate_silence is True
+        assert src.metrics.get("front_silent_on_purpose") == 1
+
+    def test_the_safety_net_lines_fit_when_there_is_nothing_to_look_at(self):
+        """The hold pool plays on time alone, after "Yes, I have a moment." as often as
+        after a request: no line in it may claim to be looking at or checking something."""
+        hold = _artifact().beats["hold"]
+        assert sorted(hold) == ["Bear with me.", "Just a moment.", "One moment.", "One second."]
+        assert "Still with you." not in hold, "that line is for a caller already waiting"
 
     def test_an_unsure_read_still_gets_a_beat(self, monkeypatch):
         src, got = self._run(monkeypatch, FrontRead("UNSURE", 0.3))
@@ -290,8 +234,8 @@ class TestReasonedSilenceIsAbsolute:
         """FRONT_REPEAT_ENABLED=0 used to raise the confidence floor to 1.1,
         which silenced every tier, not just the repeat."""
         monkeypatch.setattr(settings, "front_repeat_enabled", False)
-        src, got = self._run(monkeypatch, FrontRead("FIGURE", 0.9))
-        assert got[0] in src._cfg.tiers["lookup"], "a FIGURE read still earns a look-up"
+        src, got = self._run(monkeypatch, FrontRead("FIGURE", 0.9, {"needs_lookup": 0.9}))
+        assert got[0] in src._cfg.tiers["lookup"], "a look-up question still earns its line"
 
     def test_a_silent_pick_keeps_its_reason(self):
         """The root cause, pinned directly: a Pick with no text must still be

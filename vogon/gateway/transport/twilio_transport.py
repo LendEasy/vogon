@@ -194,6 +194,9 @@ class TwilioTransport(BaseTransport):
         # Set when a turn ends with no audio delivered; cleared as
         # soon as a later turn is heard. None = the caller can hear us.
         self._tts_mute_since: float | None = None
+        # How long THIS stream attempt may wait for the speech service's first audio (None: as
+        # long as it takes). Set per attempt by _send_response; read by _interruptible_tts.
+        self._first_audio_limit_sec: float | None = None
         self._tts_cancel = asyncio.Event()
         self._tts_ended_at: float = 0.0   # monotonic timestamp TTS last finished
         # Delivery reporting (docs/speech-delivery-completion.md): the audio_id
@@ -1184,10 +1187,20 @@ class TwilioTransport(BaseTransport):
         _s_total, _s_sent, _heard = 0, 0, ""
         self._fc_ms = None
         self._fc_t = None
+        # THE FIRST-AUDIO LIMIT. The first attempt waits this long for the speech service's
+        # first audio and no longer: past it the attempt fails with nothing sent, and the
+        # recovery below (reconnect, speak the whole line, no apology) runs. Measured
+        # 2026-11-24: one line of ~480 got its first audio after 3,923 ms (every other in
+        # 83-504 ms), and the caller sat in silence for all of it with the answer ready
+        # behind it. The RETRY is not timed: a second early give-up would leave the line
+        # unspoken, which is worse than a slow one. docs/voice-timing-constants.md §5.
+        limit_ms = settings.tts_first_audio_timeout_ms
+        self._first_audio_limit_sec = limit_ms / 1000.0 if limit_ms > 0 else None
         try:
             (
                 chunks_sent, had_error, _s_total, _s_sent, _heard,
             ) = await self._stream_once(text, audio_id)
+            self._first_audio_limit_sec = None
             buffered_chunks = chunks_sent
             if had_error:
                 await asyncio.sleep(0.2)
@@ -1248,6 +1261,7 @@ class TwilioTransport(BaseTransport):
                 elif self._tts_mute_since is None:
                     self._tts_mute_since = time.monotonic()
         finally:
+            self._first_audio_limit_sec = None
             self._tts_playing = False
             self._audio_log.emit(
                 time.monotonic(), "tts_end",
@@ -1385,19 +1399,28 @@ class TwilioTransport(BaseTransport):
         return _RESPEAK_APOLOGY + remainder
 
     async def _interruptible_tts(self, stream, cancelled_item):
-        """Wake the player on cancellation even when the provider is silent."""
-        if self._floor is None:
+        """Wake the player on cancellation even when the provider is silent, and stop waiting
+        for a provider that has sent NO audio within the first-audio limit (see _send_response):
+        that raises, the attempt ends with nothing sent, and the send path reconnects and
+        speaks the line on a fresh socket."""
+        limit = self._first_audio_limit_sec
+        if self._floor is None and limit is None:
             async for item in stream:
                 yield item
             return
         iterator = stream.__aiter__()
-        cancel = asyncio.create_task(self._tts_cancel.wait())
+        cancel = asyncio.create_task(self._tts_cancel.wait()) if self._floor is not None else None
         next_chunk = None
         try:
             while True:
                 next_chunk = asyncio.create_task(iterator.__anext__())
-                done, _ = await asyncio.wait((next_chunk, cancel), return_when=asyncio.FIRST_COMPLETED)
-                if cancel in done:
+                waited = (next_chunk, cancel) if cancel is not None else (next_chunk,)
+                done, _ = await asyncio.wait(waited, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    raise TimeoutError(
+                        f"no audio from the speech service within {limit * 1000:.0f} ms")
+                limit = None                  # only the FIRST audio is timed
+                if cancel is not None and cancel in done:
                     next_chunk.cancel()
                     await asyncio.gather(next_chunk, return_exceptions=True)
                     yield cancelled_item
@@ -1407,10 +1430,12 @@ class TwilioTransport(BaseTransport):
                 except StopAsyncIteration:
                     return
         finally:
-            cancel.cancel()
+            if cancel is not None:
+                cancel.cancel()
             if next_chunk is not None and not next_chunk.done():
                 next_chunk.cancel()
-            await asyncio.gather(cancel, *([next_chunk] if next_chunk is not None else []), return_exceptions=True)
+            pending_tasks = [task for task in (cancel, next_chunk) if task is not None]
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
             await iterator.aclose()
 
     async def _do_tts_stream_sentences(

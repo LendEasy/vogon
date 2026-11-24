@@ -22,6 +22,7 @@ from deepgram.speak.v1.types.speak_v1flushed import SpeakV1Flushed
 from deepgram.speak.v1.types.speak_v1metadata import SpeakV1Metadata
 from deepgram.speak.v1.types.speak_v1text import SpeakV1Text
 
+from vogon.gateway.pipeline.tts_flux import FluxSpeech, is_flux_voice
 from vogon.gateway.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,9 @@ def _strip_wav_header(data: bytes) -> bytes:
 
 
 class TTSClient:
+    # set per instance in __init__; a class default keeps a client built without __init__ on /v1
+    _flux = None
+
     def __init__(
         self,
         voice: str | None = None,
@@ -131,9 +135,17 @@ class TTSClient:
         self._sample_rate = sample_rate
         self._ws_client = None
         self._ws_cm = None
+        # A flux-* voice is spoken by the /v2/speak socket (tts_flux.py); every method below
+        # forwards to it, so the transports hold one client whichever model family speaks.
+        self._flux = (FluxSpeech(self._voice, encoding, sample_rate, settings.deepgram_api_key,
+                                 _CANCEL_DRAIN_TIMEOUT)
+                      if is_flux_voice(self._voice) else None)
 
     async def open(self) -> None:
         """Open a persistent WebSocket TTS connection for the duration of a call."""
+        if self._flux:
+            await self._flux.open()
+            return
         self._ws_cm = self._client.speak.v1.connect(
             encoding=self._encoding,
             model=self._voice,
@@ -147,6 +159,9 @@ class TTSClient:
 
     async def close(self) -> None:
         """Close the WebSocket connection at call end."""
+        if self._flux:
+            await self._flux.close()
+            return
         if self._ws_cm:
             try:
                 await self._ws_cm.__aexit__(None, None, None)
@@ -187,6 +202,8 @@ class TTSClient:
 
     @property
     def is_open(self) -> bool:
+        if self._flux:
+            return self._flux.is_open
         return self._ws_client is not None
 
     async def cancel(self) -> None:
@@ -195,6 +212,9 @@ class TTSClient:
         Sends Clear and drains the socket until Cleared is received, so the
         next stream() call starts with a clean WebSocket buffer.
         """
+        if self._flux:
+            await self._flux.cancel()
+            return
         if not self._ws_client:
             return
         try:
@@ -231,6 +251,10 @@ class TTSClient:
         only on the stream's very first audio chunk. Stops after the LAST
         segment's Flushed.
         """
+        if self._flux:
+            async for item in self._flux.stream_segments(segments):
+                yield item
+            return
         if not self._ws_client:
             raise RuntimeError("TTSClient.open() must be called before stream_segments()")
         if not segments:
@@ -282,6 +306,10 @@ class TTSClient:
 
         Raises RuntimeError if open() has not been called.
         """
+        if self._flux:
+            async for item in self._flux.stream(text):
+                yield item
+            return
         if not self._ws_client:
             raise RuntimeError("TTSClient.open() must be called before stream()")
 

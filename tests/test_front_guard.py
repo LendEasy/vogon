@@ -6,6 +6,7 @@ part of the front model that must never depend on a prompt behaving.
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -177,3 +178,65 @@ def test_a_deliberate_silence_still_gets_a_beat_when_the_desk_is_slow(monkeypatc
 
     text, audio_id = asyncio.run(scenario())
     assert (text, audio_id) == ("One moment.", "front-1")
+
+
+def _silent_source(monkeypatch):
+    monkeypatch.setattr(gw_settings.settings, "front_min_gap_sec", 0.0)
+    monkeypatch.setattr(gw_settings.settings, "front_engine", "llm")
+    src = FrontModelSource(FrontConfig("prompt", {"hold": ["One moment."]}, []), agent_name="Maya", lender_name="")
+
+    async def empty(_):
+        return ""
+
+    monkeypatch.setattr(FrontModelSource, "_generate", lambda self, u: empty(u))
+    return src
+
+
+def test_the_beat_deadline_runs_from_the_first_end_of_turn_signal(monkeypatch):
+    """The eager end of turn primes the source; the final opens the hold 0.2-0.5 s
+    later. The deadline is measured from the eager, so the wait for the final is
+    not silence added on top of it (user decision 2026-11-24)."""
+    src = _silent_source(monkeypatch)
+
+    async def scenario():
+        src.prime("They can contact me by phone.")          # the eager end of turn
+        await asyncio.sleep(0.25)
+        src.prime("They can contact me by phone.")          # the final: same text, same clock
+        opened = time.monotonic()
+        line = await src.hold_line(0.4, 0.4)
+        return line, time.monotonic() - opened
+
+    (text, _), waited = asyncio.run(scenario())
+    assert text == "One moment."
+    assert 0.05 < waited < 0.3, f"the hold waited {waited:.2f}s; 0.15s of the 0.4s deadline was left"
+
+
+def test_a_hold_that_opens_after_the_deadline_gets_its_beat_at_once(monkeypatch):
+    src = _silent_source(monkeypatch)
+
+    async def scenario():
+        src.prime("Okay.")
+        await asyncio.sleep(0.3)
+        opened = time.monotonic()
+        line = await src.hold_line(0.2, 0.2)
+        return line, time.monotonic() - opened
+
+    (text, _), waited = asyncio.run(scenario())
+    assert text == "One moment." and waited < 0.1
+
+
+def test_the_same_words_on_the_next_turn_start_a_new_clock(monkeypatch):
+    """"Yes." twice in a row: the second turn's deadline must not be measured from the first's signal."""
+    src = _silent_source(monkeypatch)
+
+    async def scenario():
+        src.prime("Yes.")
+        await src.hold_line(0.05, 0.05)
+        await asyncio.sleep(0.3)
+        src.prime("Yes.")                                   # the next turn, the same words
+        opened = time.monotonic()
+        line = await src.hold_line(0.2, 0.2)
+        return line, time.monotonic() - opened
+
+    (text, _), waited = asyncio.run(scenario())
+    assert text == "One moment." and waited >= 0.15

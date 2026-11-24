@@ -128,6 +128,11 @@ class GatewaySettings(BaseSettings):
     # See docs/voice-timing-constants.md §3.
     tts_pacing_mode: str = "sentence"              # sentence | burst
     tts_buffer_lead_ms: int = 500                  # audio Twilio may buffer ahead of real time
+    # How long a line's first attempt waits for the speech service's FIRST audio before the
+    # socket is replaced and the line spoken again on the new one (0 = wait as long as it
+    # takes). Normal first audio is 83-504 ms (about 480 lines, 2026-11-24); the one outlier
+    # was 3,923 ms of silence. The retry itself is not timed. docs/voice-timing-constants.md §5.
+    tts_first_audio_timeout_ms: int = 800
     # TTS audio profile for Twilio phone calls.
     # "mulaw" at 8000 Hz requests phone-optimised audio directly from Deepgram,
     # bypassing Python-side resampling. Twilio Media Streams only accept mulaw
@@ -206,18 +211,21 @@ class GatewaySettings(BaseSettings):
     # Empty = the model tier is OFF; the hold uses the call's FillerPolicy pools.
     # examples/front.yaml is a neutral template.
     front_config_path: str = ""
-    front_beat_after_ms: int = 900                 # hold still open, the model LATE or failed → a beat; also the request's timeout
-    front_beat_after_empty_ms: int = 1500          # hold still open, the model deliberately said NOTHING → a beat, later
+    front_beat_after_ms: int = 2500                # hold still open with no line (none was offered, or the read is LATE or failed) → a short line; also the jev read's timeout
+    front_beat_after_empty_ms: int = 2500          # hold still open and the line was NOTHING on purpose (a plain answer, identity data) → a short line, the last resort
     front_wait_again_after_ms: int = 2500          # answer still not back after a front line → one more beat
     front_max_words: int = 12                      # one sentence, no exceptions
     front_min_gap_sec: float = 6.0                 # minimum spacing between any two front lines
-    # Which engine reads the turn for the front voice.
-    #   "jev"  — one decisions call: what move will the DESK open with, plus
-    #            riders. The words come from approved pools, so a wrong read
-    #            costs a wrong line, never an unsafe one. Default.
+    # Where the front voice's line comes from.
+    #   "turn" — the TURN SERVICE composes it and hands it over with its reply
+    #            to the early end-of-turn signal (ProcessEventsResponse.filler);
+    #            the gateway asks no model, checks the line with the front
+    #            guard and plays it when the hold opens. Default (2026-11-24).
+    #   "jev"  — one decisions call made here: three facts about the caller's
+    #            line pick a line from the approved pools.
     #   "llm"  — the original free-text composer (docs/voice-gateway-front-model.md).
     #   "off"  — beats only, the pre-model behaviour.
-    front_engine: str = "jev"
+    front_engine: str = "turn"
     front_move_floor: float = 0.45                 # below this confidence on the desk move, say nothing
     front_repeat_enabled: bool = True              # the "say that again" short-circuit
 

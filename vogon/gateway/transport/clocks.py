@@ -179,7 +179,7 @@ class CallClocks:
         self._source = None
         # Timing knobs for the model source (settings, documented in
         # voice-timing-constants.md): set by install_line_source.
-        self._src_beat_after_s = 0.9
+        self._src_beat_after_s = 2.5
         self._src_wait_again_s = 2.5
         self._src_beat_after_empty_s = None
 

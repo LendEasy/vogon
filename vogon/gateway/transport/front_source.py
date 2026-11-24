@@ -28,7 +28,7 @@ from cerebras.cloud.sdk import AsyncCerebras
 from vogon.gateway.settings import settings
 from vogon.gateway.transport import front_moves
 from vogon.gateway.transport.front_guard import BEAT_MAX_WORDS, guard, lint_pool
-from vogon.gateway.transport.front_pick import REPEAT, SILENCE, Pick, pick
+from vogon.gateway.transport.front_pick import NO_BEAT_SILENCES, REPEAT, SILENCE, Pick, pick
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +120,7 @@ class FrontConfig:
                 logger.error("FRONT | tier pool %r refused: %s", kind, bad)
                 continue
             tiers[str(kind)] = pool
-        if not prompt:
+        if not prompt and settings.front_engine == "llm":
             logger.error("FRONT | %s has no prompt — LLM tier OFF", path)
         return cls(prompt, beats, must, tiers,
                    doc.get("move_criteria") or {}, doc.get("move_riders") or {},
@@ -148,12 +148,18 @@ class FrontModelSource:
         self._result_for = ""
         self._model_empty = False       # the model answered "" on purpose (vs late/failed)
         self._speech_gen = 0            # bumped whenever the borrower is heard again
+        # The hold's deadlines run from the FIRST end-of-turn signal for the
+        # utterance (the eager one when there is one), not from the final
+        # that opens the hold: the final lands 0.2-0.5 s later, and that wait
+        # was silence on top of the deadline (user decision 2026-11-24).
+        self._primed_at: float | None = None
+        self._clock_used = False        # a hold has already run on this clock
         self._pool_state: dict[str, list[str]] = {}
         self._last_beat: dict[str, str] = {}
         self._last_line_t = 0.0
         self._n = 0
         self._distress_latch = False    # distress is STICKY for the rest of the turn
-        self._deliberate_silence = False  # the read chose to be quiet, for a reason
+        self._deliberate_silence = False  # distress or a goodbye: no beat this turn
         self.metrics: dict[str, int] = {}
 
     def _can_compose(self) -> bool:
@@ -162,6 +168,8 @@ class FrontModelSource:
         eng = settings.front_engine
         if eng == "off":
             return False
+        if eng == "turn":
+            return True                 # the turn service composes; nothing is needed here
         if eng == "jev":
             return self._cfg.can_read_moves
         return bool(self._cfg.prompt)
@@ -188,12 +196,38 @@ class FrontModelSource:
             # take the seventy five"). The hold's barge rule would cut it,
             # but the borrower still hears us start.
             self._speech_gen += 1
+        if text and (text != self._primed_text or self._clock_used):
+            self._primed_at, self._clock_used = time.monotonic(), False
         if not self._can_compose() or not text or text == self._primed_text:
             return
         self.cancel()
         self._primed_text = text
         self._deliberate_silence = False
+        if settings.front_engine == "turn":
+            # The turn service composes this utterance's line and hands it
+            # over with its reply to the early end-of-turn signal (``offer``).
+            # Until then the line is a promise: a hold that opens first waits
+            # on it up to its deadline, exactly as it waits on a model here.
+            self._task = asyncio.get_running_loop().create_future()
+            return
         self._task = asyncio.create_task(self._generate(text))
+
+    def offer(self, text: str, line: str | None) -> None:
+        """The turn service's line for the utterance ``text`` (its reply to
+        the early end-of-turn signal; None or "" = it has none). Ignored
+        unless that utterance is still the one being waited on: a caller who
+        carried on speaking has been primed with new words since, and a line
+        written for the old ones must not play. The line is checked like any
+        other before it is spoken (``_admit``)."""
+        if settings.front_engine != "turn" or text != self._primed_text:
+            return
+        task = self._task
+        if task is None or task.done():
+            return
+        line = (line or "").strip()
+        self._bump("front_generated" if line else "front_empty")
+        logger.info("FRONT | turn service -> %r", line)
+        task.set_result(line)
 
     def cancel(self) -> None:
         """The borrower resumed, or the turn was superseded: nothing composed
@@ -206,34 +240,51 @@ class FrontModelSource:
     # ── what the hold asks the source ─────────────────────────────────────
     async def hold_line(self, deadline_s: float, deadline_empty_s: float | None = None) -> tuple[str, str]:
         """The line for the turn just started, or "" — waits for the model up
-        to ``deadline_s`` (from now), then falls back to the ``hold`` beat.
+        to ``deadline_s``, then falls back to the ``hold`` beat. Both
+        deadlines are measured from the first end-of-turn signal for this
+        utterance (``prime``): a hold that opens after a deadline has already
+        passed gets its beat at once.
 
-        Two kinds of nothing: a model that was LATE or failed gets the beat
-        at ``deadline_s``; a model that deliberately answered "" (a plain
-        answer, identity data) gets it only at ``deadline_empty_s`` — the
-        desk is usually fast on those turns, and a beat at 900 ms landed in
-        the borrower's own mid-sentence pause twice in the 2026-09-20 smoke
-        (Flux finalises "Yes." before "this is Alex" arrives).
+        The safety net is time alone (user decision 2026-11-24, call
+        27138bcc: a plain answer waited about six seconds in silence because
+        a reasoned silence used to forbid the beat for the whole turn). A
+        read that is LATE or failed gets the beat at ``deadline_s``; a read
+        that chose "" — a plain answer, identity data, an unsure read — gets
+        it at ``deadline_empty_s``. A caller in distress is left in silence
+        (the desk opens with its own acknowledgement), and so is a goodbye.
         Returns (text, audio_id)."""
-        t0 = time.monotonic()
+        now = time.monotonic()
+        t0 = now if self._clock_used or self._primed_at is None else self._primed_at
+        self._clock_used = True
         text = ""
         empty_on_purpose = False
         task = self._task
         if task is not None:
             try:
-                text = await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, deadline_s))
+                text = await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, deadline_s - (now - t0)))
                 empty_on_purpose = not text
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+            except asyncio.TimeoutError:
+                self._bump("front_late")
+            except asyncio.CancelledError:
+                # Two different cancellations arrive here. The LINE was
+                # cancelled (the caller resumed): there is no line, carry on
+                # to the beat rules. The HOLD was ended while it waited (the
+                # answer arrived first): stop now. Carrying on used to admit a
+                # beat nobody would hear, and the spacing rule then counted it
+                # and withheld the next turn's line (found 2026-11-24 by the
+                # text-only timing replay).
+                if not task.cancelled():
+                    raise
                 self._bump("front_late")
             except Exception:
                 self._bump("front_error")
         gen = self._speech_gen
         if not text and empty_on_purpose and self._deliberate_silence:
-            # A reasoned silence is absolute: no beat over the top of it.
+            # Distress and a goodbye are the silences no beat may cover.
             self._bump("front_silent_on_purpose")
             return "", ""
         if not text and empty_on_purpose and deadline_empty_s is not None:
-            # Wait out the longer deadline in small steps, and give up the
+            # Wait out the empty deadline in small steps, and give up the
             # moment the borrower is heard again.
             while (time.monotonic() - t0) < deadline_empty_s:
                 await asyncio.sleep(0.05)
@@ -365,23 +416,18 @@ class FrontModelSource:
             got = Pick(SILENCE, "", "rider:repeat_disabled")
         ms = (time.perf_counter() - t0) * 1000
         if got is None or not got.text:
-            # TWO KINDS OF QUIET, and only one of them may be overridden by a
-            # beat. A rider fired means we KNOW to be quiet — the caller gave
-            # a plain answer, read out identity data, said goodbye, or is in
-            # distress the desk is about to acknowledge. An unsure or failed
-            # read means we do not know, and there a beat still beats dead air.
-            # Measured on a real call: "Yeah. This is John speaking." read
-            # PROCEDURE 0.91 and chose silence correctly, and the hold played
-            # "Let me check that for you now." over the top at the empty
-            # deadline, which then collided with the desk's own line and drew
-            # the silence ladder on top of that.
+            # TWO KINDS OF QUIET. Distress and a goodbye are the ones the hold's
+            # beat may not cover: the desk is about to acknowledge the first in
+            # its own words, and "Bear with me." after "Goodbye." is wrong.
+            # Every other silence — a plain answer, identity data, an unsure
+            # read — means "no line fits", not "the caller may wait
+            # in silence": the hold's beat still plays at its deadline if the
+            # answer is not back (user decision 2026-11-24).
             # `got is not None`, never `if got`: a silent Pick has no text, and
-            # an earlier __bool__ override made it falsy, so every reasoned
-            # silence lost its reason here, _deliberate_silence was never set,
-            # and the hold's beat played over it anyway. Found on a live
-            # phone-path call: "Yes, that's fine." -> silent -> "Taking a look."
+            # an earlier __bool__ override made it falsy, so every silent pick
+            # lost its reason here.
             reason = got.reason if got is not None else "repeat_disabled"
-            self._deliberate_silence = reason.startswith("rider:")
+            self._deliberate_silence = reason in NO_BEAT_SILENCES
             logger.info("FRONT | %.0f ms | move=%s conf=%.2f -> silent (%s)%s",
                         ms, read.move, read.confidence, reason,
                         " [no beat]" if self._deliberate_silence else "")
@@ -432,7 +478,8 @@ def build_front_source(*, agent_name: str, lender_name: str,
     the hold then behaves exactly as before this module existed."""
     if not settings.front_model_enabled:
         return None
-    if not settings.cerebras_api_key:
+    composed_here = settings.front_engine != "turn"     # "turn": the turn service's model, not ours
+    if composed_here and not settings.cerebras_api_key:
         logger.error("FRONT | enabled but CEREBRAS_API_KEY is empty — OFF")
         return None
     path = settings.resolved_front_config_path()
@@ -440,11 +487,12 @@ def build_front_source(*, agent_name: str, lender_name: str,
         logger.info("FRONT | FRONT_CONFIG_PATH unset — model tier OFF; the hold uses the call's filler pools")
         return None
     cfg = FrontConfig.load(path)
-    if cfg is None or not cfg.prompt:
+    if cfg is None or (composed_here and not cfg.prompt):
         return None
-    try:
-        asyncio.get_running_loop().create_task(warm())
-    except RuntimeError:
-        pass
+    if composed_here:
+        try:
+            asyncio.get_running_loop().create_task(warm())
+        except RuntimeError:
+            pass
     return FrontModelSource(cfg, agent_name=agent_name, lender_name=lender_name,
                             borrower_first_name=borrower_first_name)

@@ -141,6 +141,19 @@ them after 2026-10-29, and they were removed 2026-10-30.
 | `_DRAIN_WINDOW_MAX_SEC` | `90.0` | `voice-gateway/vogon/gateway/transport/twilio_transport.py` | how long a pending mark may keep the barge gate open |
 | `_TTS_FRAME_GAP_WARN_MS` | `60` | `voice-gateway/vogon/gateway/transport/twilio_transport.py` | send-side gap that warns **when running behind real time** |
 | `_SEND_QUEUE_DEPTH_WARN` | `25` | `voice-gateway/vogon/gateway/transport/twilio_transport.py` | send-queue depth that warns (~500 ms backed up) |
+| `tts_first_audio_timeout_ms` | `800` | `voice-gateway/vogon/gateway/settings.py` (env-tunable) | how long a line's first attempt waits for the speech service's first audio before the socket is replaced and the line is spoken again |
+
+**`tts_first_audio_timeout_ms`: a silent speech service is not waited on.** Until
+2026-11-24 nothing bounded the wait between sending a line's text and its first
+audio. On a live call that day one filler's first audio arrived after 3,923 ms
+(every other of about 480 lines: 83-504 ms). The caller heard nothing for 4.5 s,
+and the answer, ready after 1.4 s, queued behind it. Past the limit the attempt
+ends with nothing sent, so the existing recovery runs unchanged: reconnect, then
+the whole line with no apology (nothing was heard). `800` sits above every normal
+first audio measured and costs a wrong give-up about half a second, never a
+repeated word. Only the first attempt is timed: a retry that also gave up early
+would leave the line unspoken. `0` turns the limit off. Both gateways apply it
+(Rust: `crates/transport/src/session/playback.rs`).
 
 ### Borrowed defaults we now depend on
 
@@ -236,15 +249,31 @@ read by the gateway process; the ledger test below checks them.
 | constant | value | where | what it bounds |
 |---|---|---|---|
 | `front_budget_ms` | `500` | `data-plane/app/config.py` | eager end of turn → the model's line ready, provider RTT and generation included; over it, the hold falls back to a beat |
-| `front_beat_after_ms` | `900` | `voice-gateway/vogon/gateway/settings.py` | the hold still open and the model LATE or failed → a beat from the `hold` pool; also the model request's timeout (a line at 700 ms still beats a beat at 900) |
-| `front_beat_after_empty_ms` | `1500` | `voice-gateway/vogon/gateway/settings.py` | the hold still open and the model deliberately said NOTHING (a plain answer, identity data) → a beat, later: on those turns the desk is usually fast, and a beat at 900 ms landed in the borrower's own mid-sentence pause twice in the 2026-09-20 smoke |
+| `front_beat_after_ms` | `2500` | `voice-gateway/vogon/gateway/settings.py` | the hold still open and no line (the turn service offered none for this utterance, or a read made here is LATE or failed) → a beat from the `hold` pool, the last resort; also the jev read's timeout |
+| `front_beat_after_empty_ms` | `2500` | `voice-gateway/vogon/gateway/settings.py` | the hold still open and the line was NOTHING on purpose (a plain answer, identity data) → a beat, the last resort. With the jev read a caller in distress and a goodbye stay silent |
 | `front_wait_again_after_ms` | `2500` | `voice-gateway/vogon/gateway/settings.py` | the answer still not back this long after a front line → one beat from the `wait` pool, once per turn |
 | `front_min_gap_sec` | `6.0` | `voice-gateway/vogon/gateway/settings.py` | minimum spacing between any two front lines, both tiers — a model line, a hold beat and a wait beat never stack on one slow turn |
 
 **Why these.** The prototype (`voice-gateway/prototypes/front_model/RESULTS.md`)
 measured the model at p50 ~230 ms, p90 ~330 ms, max ~560 ms over 46 turns ×
 9 runs; 500 ms holds all but one or two turns per run and the late ones fall
-to a beat, never to a slow line. 900 ms is where "hello?" starts on a phone.
+to a beat, never to a slow line. Both beat deadlines are 700 ms, a safety net on
+time alone (user decision 2026-11-24): they were 900 and 1500 ms, and a read that
+chose silence for a reason got no beat at all, however long the desk took. On
+call 27138bcc a plain answer ("They can contact me by phone") then waited about
+six seconds in silence. The earlier values guarded against a beat landing in the
+borrower's own mid-sentence pause (twice in the 2026-09-20 smoke) or on top of a
+fast desk answer; 700 ms accepts that risk for no dead air (600 ms first, raised the
+same day after eight live calls put a beat in front of nearly every answer).
+The deadlines went to 1500 ms the same day, on measurement: over 407 recorded turns the
+answer was ready a median 1.13 s after the end of turn, so a beat at 700 ms played on 84%
+of turns and on 47 of 57 scored fillers the answer was already waiting when the beat ended.
+At 1500 ms (the value from 2026-11-24 morning) a beat played on about 30% of turns and 17 of 20 such beats landed with the answer already waiting behind them, so it moved to 2500 ms the same day, where about 7% of turns are still unanswered: a line now either starts when the hold opens (the turn service's, `front_engine=turn`) or is this last resort. The read's own request timeout stays tied
+to `front_beat_after_ms`.
+Both deadlines are measured from the FIRST end-of-turn signal for the utterance (the
+eager one when there is one), not from the final that opens the hold: the final
+landed 0.2-0.5 s after the eager on the 2026-11-24 calls, and that wait was silence
+on top of the deadline. A line still never plays before the final.
 The model request runs to `front_beat_after_ms`, not to the 500 ms target: the 2026-09-20 smoke lost a sympathy line to a 500 ms client cut while the hold would have waited to 900 anyway. 2.5 s is the interval today's canned continuation used (`interval_ms` 700 was
 for three phrases in a row; one beat wants more room). 6 s keeps a front line
 from ever being followed by another within a breath.

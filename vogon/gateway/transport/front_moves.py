@@ -63,7 +63,7 @@ LOOKUP_EARNED = frozenset({"FIGURE", "EXPLANATION", "OFFER"})
 # _DESIGN.md: "a fact that must survive beside an exclusive family's winner is
 # its own yes/no rider").
 RIDERS = ("distress", "not_the_borrower", "identity_data", "unintelligible",
-          "repeat_request", "closing", "plain_answer")
+          "repeat_request", "closing", "plain_answer", "needs_lookup")
 
 
 @dataclass(frozen=True)

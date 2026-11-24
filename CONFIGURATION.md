@@ -89,6 +89,7 @@ Generated from the settings class (`vogon/gateway/settings.py`); regenerate when
 |---|---|---|---|---|
 | `tts_pacing_mode` | `TTS_PACING_MODE` | `str` | `"sentence"` | sentence / burst — Bounded playout buffer (full-duplex-semantic-barge-in §6, Phase 3). sentence = per-sentence TTS segments + paced release: Twilio holds only tts_buffer_lead_ms o |
 | `tts_buffer_lead_ms` | `TTS_BUFFER_LEAD_MS` | `int` | `500` | audio Twilio may buffer ahead of real time |
+| `tts_first_audio_timeout_ms` | `TTS_FIRST_AUDIO_TIMEOUT_MS` | `int` | `800` | how long a line's first attempt waits for the speech service's first audio before the socket is replaced and the line spoken again (0 = no limit) |
 | `tts_phone_encoding` | `TTS_PHONE_ENCODING` | `str` | `"mulaw"` | TTS audio profile for Twilio phone calls. "mulaw" at 8000 Hz requests phone-optimised audio directly from Deepgram, bypassing Python-side resampling. Twilio Med |
 | `tts_phone_sample_rate` | `TTS_PHONE_SAMPLE_RATE` | `int` | `8000` |  |
 
@@ -137,12 +138,12 @@ Generated from the settings class (`vogon/gateway/settings.py`); regenerate when
 | `front_model` | `FRONT_MODEL` | `str` | `"qwen-3.8-27b"` | Cerebras model id |
 | `front_model_effort` | `FRONT_MODEL_EFFORT` | `str` | `"none"` | reasoning_effort; "none" = no reasoning tokens |
 | `front_config_path` | `FRONT_CONFIG_PATH` | `str` | `""` | The domain's front artifact (prompt + beat pools + must_not_say). Empty = the model tier is OFF; the hold uses the call's FillerPolicy pools. examples/front.yaml is a neutral template. |
-| `front_beat_after_ms` | `FRONT_BEAT_AFTER_MS` | `int` | `900` | hold still open, the model LATE or failed → a beat; also the request's timeout |
-| `front_beat_after_empty_ms` | `FRONT_BEAT_AFTER_EMPTY_MS` | `int` | `1500` | hold still open, the model deliberately said NOTHING → a beat, later |
+| `front_beat_after_ms` | `FRONT_BEAT_AFTER_MS` | `int` | `2500` | hold still open with no line (none was offered, or the read is late or failed) → a short line, the last resort; also the jev read's timeout |
+| `front_beat_after_empty_ms` | `FRONT_BEAT_AFTER_EMPTY_MS` | `int` | `2500` | hold still open and the line was NOTHING on purpose → a short line, the last resort; hardship and a goodbye stay silent |
 | `front_wait_again_after_ms` | `FRONT_WAIT_AGAIN_AFTER_MS` | `int` | `2500` | answer still not back after a front line → one more beat |
 | `front_max_words` | `FRONT_MAX_WORDS` | `int` | `12` | one sentence, no exceptions |
 | `front_min_gap_sec` | `FRONT_MIN_GAP_SEC` | `float` | `6.0` | minimum spacing between any two front lines |
-| `front_engine` | `FRONT_ENGINE` | `str` | `"jev"` | Which engine reads the turn for the front voice. "jev"  — one decisions call: what move will the DESK open with, plus riders. The words come from approved pools |
+| `front_engine` | `FRONT_ENGINE` | `str` | `"turn"` | Who writes the line that covers the wait. "turn" (default) — the turn service composes it on the early end-of-turn signal and returns it in that reply (`ProcessEventsResponse.filler`); nothing is asked here and no model key is needed; the line is held until the turn is final and passes the front guard. "jev" / "llm" — the gateway reads the turn itself (the earlier engines). "off" — no composed line, only the timed one. |
 | `front_move_floor` | `FRONT_MOVE_FLOOR` | `float` | `0.45` | below this confidence on the desk move, say nothing |
 | `front_repeat_enabled` | `FRONT_REPEAT_ENABLED` | `bool` | `True` | the "say that again" short-circuit |
 

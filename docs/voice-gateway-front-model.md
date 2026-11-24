@@ -28,6 +28,57 @@ changes by file.
 
 ---
 
+## 0a. The line is the turn service's (2026-11-24) — `front_engine=turn`, the default
+
+Read this first: it changes who writes the line. Everything below about the hold, the
+guard, the beats and the call-log row still applies; the model call no longer happens here.
+
+**What happens on a turn**
+
+1. The speech recogniser's EARLY end-of-turn signal goes to the turn service as it always
+   did (`UtteranceEager`). The turn service starts the engine's turn on it and, beside
+   that, asks a fast model for the few words that cover the wait.
+2. Its reply to that early request carries the line: `ProcessEventsResponse.filler`
+   (`None` = no line). The driver hands it to the source (`FrontModelSource.offer`), which
+   keeps it only while that utterance is still the one being waited on.
+3. The FINAL end-of-turn opens the hold. The source's line is there already (the driver
+   sends one request at a time, so the early reply has been read before the final is
+   sent), is checked by the front guard (§8) and plays at once. If the answer has
+   already arrived, nothing plays, as before.
+4. A caller who carries on speaking after the early signal is primed with new words: the
+   old line is dropped. No line, a refused line or a late one leaves the timed beat
+   (`front_beat_after_ms`, now 2500 ms) as the last resort.
+
+**Where the words come from.** Not from the gateway and not from the turn service. The
+turn service asks the engine its workflow names for a *filler declaration*
+(`data-plane/app/framework/filler.py`: the prompt, the model seat, the budget for one
+line) and does the rest (`data-plane/app/turns/filler.py`). The collections declaration is
+the `filler` block of `app/agents/collections/lines/front.yaml`; a hosted agent returns it
+in `GET /agent`. A domain that declares none has no composed line.
+
+**What the engine is told.** A turn started by an early signal carries the annotation
+`filler` when a line is being composed beside it. The collections agent reads it as: do
+not open this reply with sympathy for what was just said, and do not say you are looking
+(the filler says one or the other). A typed turn, or a turn with no early signal, carries
+no annotation and the agent speaks as it always did.
+
+**The cost of the wait for the line.** The early reply is held for the model, never
+longer than the declaration's `timeout_ms` (400 for collections). Measured 2026-11-24 on
+122 recorded turns with the collections prompt: a line in a median 118 ms (90th
+percentile 150 ms, worst 238 ms). The gap between the early and the final signal on the
+same calls was a median 240 ms (a tenth under 45 ms), so on about a third of turns the
+final is sent a few tens of milliseconds later than it would have been. The engine's own
+work started at the early signal and is not delayed.
+
+**What was measured** (same 122 turns, a judge reading each line against the answer the
+agent really gave): 58 lines played, all judged to fit, none out of place or wrong; one
+stopped by the guard; a sympathy line doubled by the answer's own on the two job-loss
+turns, which is what the annotation above is for.
+
+**Switching back.** `FRONT_ENGINE=jev` (the read made here, lines from the approved pool)
+or `llm` (the composer of §0) in the gateway; `FILLER_ENABLED=0` in the turn service
+stops it composing.
+
 ## 0. v1 as built (2026-09-19) — the drop-in, plus the outcome row
 
 What shipped is the drop-in the design's "reused unchanged" table describes,
@@ -78,7 +129,7 @@ prompt (the prototype's one-sentence r2), two beat pools, `must_not_say`.
 (the real driver in Twilio mode through the real `/turn/v1`, the model
 scripted). Live: `tests/smoke_fillers_live.py` with real Deepgram audio and
 the real model — "What are your office hours?" → Qwen in 530 ms → "Let me
-pull that up for you, one moment." played as 105,600 bytes of TTS before
+pull that up for you, one moment." (the line's wording then; the comma tails were removed 2026-11-24) played as 105,600 bytes of TTS before
 the answer.
 
 **The double acknowledgement, resolved differently.** It is a registry
@@ -229,7 +280,7 @@ gateway ships none):
 
 | trigger | when (all inside our silence) | pool (examples; the registry is the source) |
 |---|---|---|
-| `hold` | the hold is still open at `beat_after_ms` (900) and tier 1 returned nothing, or missed its budget | "One moment." · "Checking on that." · "Bear with me." |
+| `hold` | the hold is still open at `beat_after_ms` (2500) and tier 1 returned nothing, or missed its budget (a caller in distress and a goodbye excepted: silence there) | "One moment." · "Checking on that." · "Bear with me." |
 | `wait` | the answer still not back `wait_again_after_ms` after a front line | "Still with you." · "Bear with me." · "Just a moment longer." |
 
 Selection is a rotation, not a random pick: each pool is walked in a
@@ -250,8 +301,8 @@ slow turn is today's filler with better words. Tier 1 exists because the
 turns that most need a line (a hardship disclosure, a proposal, a refusal)
 need *specific* words, and a generic beat there sounds like the bot. So
 the model gets the first 500 ms; the beat covers the case where it had
-nothing to say or was late and the desk is still working at 900 ms — the
-borrower is waiting either way, and 900 ms of silence on a phone is where
+nothing to say or was late and the desk is still working at 2500 ms — the
+borrower is waiting either way, and a second of silence on a phone is where
 "hello?" starts.
 
 **What tier 0 is NOT for: the borrower's silence.** If we asked a question
@@ -386,7 +437,7 @@ CallConfig.front: FrontPolicy | None            # absent = no front model
   prompt: str                                    # the domain's system prompt
   front_budget_ms: 500
   wait_again_after_ms: 2500
-  beat_after_ms: 900
+  beat_after_ms: 2500
   max_words: 12                                  # one sentence, no exceptions
   front_min_gap_sec: 6
   min_confidence: <the STT gate's threshold>
@@ -553,7 +604,7 @@ the judge's.
 |---|---|---|
 | `front_budget_ms` | 500 | eager → line ready, provider RTT and generation included |
 | `wait_again_after_ms` | 2,500 | silence after a front line before a second one |
-| `beat_after_ms` | 900 | hold still open and nothing from tier 1 → a beat; below this the desk is "fast" |
+| `beat_after_ms` | 2500 | hold still open and nothing from tier 1 → a beat; below this the desk is "fast" |
 | `max_words` | 12 | one sentence, no exceptions |
 | `front_min_gap_sec` | 6 | minimum spacing between any two front lines (both tiers) |
 | lines per turn | 2 | the cap |

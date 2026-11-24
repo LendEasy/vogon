@@ -641,8 +641,9 @@ async def handle_call(
                 _front_src[0] = _src
                 transport.install_hold_speak(
                     lambda text, audio_id: _send_with_metrics(text, audio_id, front=True))
-                logger.info("FRONT | installed | model=%s beat_after=%dms",
-                            settings.front_model, settings.front_beat_after_ms)
+                logger.info("FRONT | installed | engine=%s%s beat_after=%dms", settings.front_engine,
+                            f" model={settings.front_model}" if settings.front_engine == "llm" else "",
+                            settings.front_beat_after_ms)
 
         session.state_machine.transition(CallState.ACTIVE)
 
@@ -823,6 +824,11 @@ async def handle_call(
                     if _pausing:
                         transport.resume_silence()
                     _hold = (await transport.end_hold()) if _holding else None
+                if _src is not None and isinstance(item, UtteranceEager):
+                    # The reply to the early signal carries the turn
+                    # service's line for this utterance (or none). It is held
+                    # by the source until the final opens the hold.
+                    _src.offer(item.text, _resp.filler)
                 for _ce in _resp.client_events:
                     await safe_send_text(_ce.type, _ce.payload)
                 if (_hold is not None and _hold.interrupted

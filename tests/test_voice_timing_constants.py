@@ -96,6 +96,7 @@ def _actual() -> dict[str, object]:
         "_DRAIN_WINDOW_MAX_SEC": tt._DRAIN_WINDOW_MAX_SEC,
         "_TTS_FRAME_GAP_WARN_MS": tt._TTS_FRAME_GAP_WARN_MS,
         "_SEND_QUEUE_DEPTH_WARN": tt._SEND_QUEUE_DEPTH_WARN,
+        "tts_first_audio_timeout_ms": _settings_default("tts_first_audio_timeout_ms"),
         # ...and the borrowed defaults it depends on
         "websockets.max_queue": _ws_connect_default("max_queue"),
         "websockets.ping_interval": _ws_connect_default("ping_interval"),
