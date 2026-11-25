@@ -303,6 +303,68 @@ def test_timeout_keeps_one_provider_call_while_audio_deadlines_continue(baseline
     asyncio.run(scenario())
 
 
+def _judge_answers_late(baseline, monkeypatch, first, then, verdict):
+    """The judge is asked about ``first``, the caller reaches ``then`` before it answers, and it
+    answers ``verdict``. Returns the transport after the answer was processed."""
+    h, t = baseline, baseline.t
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        pending = loop.create_future()
+        monkeypatch.setattr(loop, 'run_in_executor', lambda *args: pending)
+        await t.start()
+        await t._stt.interim(first)
+        await frames(h, 3)
+        await t._stt.interim(then)
+        await asyncio.sleep(0)
+        pending.set_result(verdict)
+        await t._floor.worker
+        # stop the judge being asked about the newer words by the worker's next lap
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    return t
+
+
+def test_a_yield_for_earlier_words_of_the_same_attempt_takes_the_floor(baseline, monkeypatch):
+    """Call 15573a7b (2026-11-24): the judge said YIELD for "Actually," while the caller was already
+    at "Actually, I have this", so the verdict was discarded and the agent talked on for 1.6 s."""
+    t = _judge_answers_late(baseline, monkeypatch, 'my situation', 'my situation changed', 'YIELD')
+    assert t._floor.caller_floor and t._tts_cancel.is_set()
+    assert 'floor_result_rejected' not in baseline.names()
+
+
+def test_a_continue_for_earlier_words_is_still_discarded(baseline, monkeypatch):
+    """More words can end a backchannel, so the newer words are judged in their own right."""
+    h, t = baseline, baseline.t
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        answers = [loop.create_future(), loop.create_future()]
+        asked = []
+
+        def execute(executor, call, text, *rest):
+            asked.append(text)
+            return answers[len(asked) - 1]
+        monkeypatch.setattr(loop, 'run_in_executor', execute)
+        await t.start()
+        await t._stt.interim('my situation')
+        await frames(h, 3)
+        await t._stt.interim('my situation changed')
+        await asyncio.sleep(0)
+        answers[0].set_result('CONTINUE')
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not t._floor.caller_floor and not t._tts_cancel.is_set()
+        assert 'floor_result_rejected' in h.names()
+        assert asked == ['my situation', 'my situation changed']
+        answers[1].set_result('UNCERTAIN')
+        await t._floor.worker
+
+    asyncio.run(scenario())
+
+
 def test_resumed_caller_invalidates_a_final_already_in_the_event_queue(baseline):
     h, t = baseline, baseline.t
     t._tts_playing = False

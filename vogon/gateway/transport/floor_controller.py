@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from vogon.gateway.settings import settings
+from vogon.gateway.textutils import continues
 from vogon.gateway.transport.barge_semantics import classify_floor, heuristic_verdict, is_echo_of
 
 
@@ -291,7 +292,7 @@ class FloorController:
             e, key = self.pending
             self.pending = None
             self.requested = key
-            heard, unheard = e.heard, e.unheard
+            heard, unheard, judged = e.heard, e.unheard, e.text
             self.emit('floor_classifier_requested', 'ambiguous_speech', e,
                       heard_text=heard, unheard_text=unheard, text=e.text,
                       decision='UNCERTAIN', action='GATHER_MORE')
@@ -306,7 +307,25 @@ class FloorController:
                 decision, reason = 'UNCERTAIN', 'classifier_timeout'
             except Exception:
                 decision, reason = 'UNCERTAIN', 'classifier_error'
-            if key != (e.id, e.revision, self.generation, self.t._last_audio_id) or self.caller_floor or not self.active_playback:
+            # A YIELD for EARLIER WORDS of the same attempt still stands when the caller has only kept
+            # talking since: the words judged are still there with more after them, and nothing
+            # newer has decided the attempt. More of the same speech does not make "the caller wants
+            # the floor" less true. The judge answers in 320-680 ms and a partial arrives about every
+            # 240 ms, so on a caller who keeps talking every verdict was for an older partial and was
+            # thrown away; the cut then waited for the persistent-speech rule (call 15573a7b,
+            # 2026-11-24: the judge said YIELD to "Actually," 0.44 s before the agent stopped).
+            # Two things are NOT carried forward: a verdict for words the transcript has since
+            # REWRITTEN (GAP-04: they are no longer what the caller said), and a CONTINUE (more
+            # words can end a backchannel).
+            current = (e.id, e.revision, self.generation, self.t._last_audio_id)
+            earlier_words = (key != current and decision == 'YIELD'
+                             and key[2:] == current[2:] and key[1] < current[1]
+                             and self.current is e and e.decision == 'UNCERTAIN'
+                             and not e.echo and not e.possible_echo
+                             and continues(judged, e.text))
+            if earlier_words:
+                reason = 'classifier_result_earlier_words'
+            if (key != current and not earlier_words) or self.caller_floor or not self.active_playback:
                 self.emit('floor_result_rejected', 'stale_revision_or_generation', e,
                           request_revision=key[1], request_generation=key[2])
             else:

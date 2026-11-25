@@ -43,3 +43,10 @@ def normalize(text: str) -> str:
 def contains(transcript: str, needle: str) -> bool:
     """True if the normalized needle is a substring of the normalized transcript."""
     return normalize(needle) in normalize(transcript)
+
+
+def continues(earlier: str, later: str) -> bool:
+    """True when ``later`` is ``earlier`` with more words after it: the same speech, carried on
+    (a transcript that was rewritten, or only repunctuated, is not a continuation)."""
+    first, second = normalize(earlier), normalize(later)
+    return bool(first) and second.startswith(first + " ")
