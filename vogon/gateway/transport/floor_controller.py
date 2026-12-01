@@ -297,10 +297,15 @@ class FloorController:
                       heard_text=heard, unheard_text=unheard, text=e.text,
                       decision='UNCERTAIN', action='GATHER_MORE')
             started = self.now()
+            # The judge's tokens go to the transport's metered usage when it keeps one (the Twilio
+            # transport does); a transport that meters nothing passes no hook. Reaching for the
+            # attribute unconditionally made every judge call on such a transport an error, which
+            # the except below turned into a silent 'classifier_error' (Rust parity, 2026-12-01).
+            judge_usage = getattr(self.t, "_judge_usage", None)
             try:
                 request = asyncio.get_running_loop().run_in_executor(
                     None, classify_floor, e.text, heard, unheard,
-                    self.t._last_speak_text, self.history(e), self.t._judge_usage.add)
+                    self.t._last_speak_text, self.history(e), judge_usage.add if judge_usage else None)
                 decision = await asyncio.wait_for(asyncio.shield(request), settings.semantic_barge_llm_timeout_ms/1000)
                 reason = 'classifier_result'
             except asyncio.TimeoutError:

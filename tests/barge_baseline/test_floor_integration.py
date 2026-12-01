@@ -78,6 +78,39 @@ def test_short_matching_final_can_still_request_floor(baseline, monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("meters_usage", [True, False])
+def test_the_judge_decides_whether_or_not_the_transport_meters_its_tokens(baseline, monkeypatch, meters_usage):
+    """The judge's tokens go to the transport's metered usage when it keeps one; a transport that
+    keeps none still gets the judge's verdict. Reaching for the counter unconditionally made every
+    judge call on such a transport an error, silently read as 'classifier_error' (Rust parity,
+    2026-12-01)."""
+    h, t = baseline, baseline.t
+    t._last_speak_text = 'Let me explain the available appointment options.'
+    if not meters_usage and hasattr(t, '_judge_usage'):
+        del t._judge_usage
+    calls = []
+
+    def judge(*args):
+        calls.append(args)
+        return 'YIELD'
+    monkeypatch.setattr('vogon.gateway.transport.floor_controller.classify_floor', judge)
+
+    async def scenario():
+        await t.start()
+        await frames(h, 3)
+        await t._stt.interim('Let me')
+        await t._stt.final('Let me')
+        assert t._floor.caller_floor
+        await t._floor.close()
+
+    asyncio.run(scenario())
+    (args,) = calls
+    if meters_usage:
+        assert args[-1] == t._judge_usage.add
+    else:
+        assert args[-1] is None
+
+
 def test_clear_removes_only_unplayed_recording_tail(baseline):
     h, t = baseline, baseline.t
     recorder = t._recorder = AudioRecorder(stores=[])
