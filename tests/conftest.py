@@ -34,6 +34,16 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
+def metering_log_file(tmp_path, monkeypatch):
+    """Every metered event goes to ONE metering log (vogon/gateway/metering/events.py): a test's
+    events go to its own file under tmp_path, never into ./storage."""
+    from vogon.gateway.settings import settings as gateway_settings  # noqa: PLC0415
+    path = tmp_path / "metering" / "metering.jsonl"
+    monkeypatch.setattr(gateway_settings, "metering_log_path", str(path))
+    return path
+
+
+@pytest.fixture(autouse=True)
 def _no_real_jev_calls(request, monkeypatch):
     """An offline test that reaches the gateway's Jev client would make a real, paid
     decisions call — and the front model turns every Jev error into "say nothing", so

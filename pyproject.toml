@@ -20,6 +20,7 @@ dependencies = [
     "python-multipart>=0.0.9",
     "httpx==0.28.1",
     "deepgram-sdk==6.0.1",
+    "PyYAML>=6",              # the rate card (vogon/gateway/metering/rate_cards.yaml)
     "twilio>=9.0.0",
     "webrtcvad>=2.0.10",
     "numpy",
@@ -50,6 +51,9 @@ Homepage = "https://github.com/LendEasy/vogon"
 
 [tool.setuptools.packages.find]
 include = ["vogon*"]
+
+[tool.setuptools.package-data]
+"vogon.gateway.metering" = ["rate_cards.yaml", "metering_event.v1.schema.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -96,6 +96,7 @@ class STTSession:
         self._keyterms = keyterms or []
         self._encoding = encoding
         self._sample_rate = sample_rate
+        self._audio_bytes = 0          # what was streamed to the provider: what it bills (audio_seconds)
         self._eot_timeout_ms = eot_timeout_ms if eot_timeout_ms is not None else settings.deepgram_eot_timeout_ms
         self._eot_threshold = eot_threshold if eot_threshold is not None else settings.deepgram_eot_threshold
         self._eager_eot_threshold = eager_eot_threshold
@@ -345,6 +346,17 @@ class STTSession:
             "low_conf_fraction": round(low_frac, 3),
         }
 
+    @property
+    def model(self) -> str:
+        return settings.deepgram_stt_model
+
+    @property
+    def audio_seconds(self) -> float:
+        """The seconds of audio streamed to the provider so far, which is what it bills: bytes sent
+        over the bytes one second of this encoding takes (mulaw 1 byte a sample, linear16 2)."""
+        width = 1 if self._encoding in ("mulaw", "alaw") else 2
+        return self._audio_bytes / float(self._sample_rate * width) if self._sample_rate else 0.0
+
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
     async def start(self) -> float:
@@ -398,6 +410,7 @@ class STTSession:
         if self._connection and self._connected:
             logger.debug("STT sending audio | bytes=%d", len(chunk))
             await self._connection._send(chunk)
+            self._audio_bytes += len(chunk)
         else:
             logger.warning("STT send_audio called but connection not ready")
 

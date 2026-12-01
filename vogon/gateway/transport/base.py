@@ -179,6 +179,31 @@ class BaseTransport(ABC):
         if log is not None:
             log.emit(time.monotonic(), event, **detail)
 
+    def metered_usage(self) -> dict:
+        """What this call used of the paid services the transport drives, read after close() by
+        the driver, which prices and writes it (vogon/gateway/metering). Every value is an
+        accumulated total. Shape (keys present only when the transport used the service)::
+
+            {"stt": {"provider": str, "model": str, "seconds": float},
+             "tts": {"provider": str, "voice": str, "characters": int},
+             "llm": [{"provider", "model", "tag", "calls", "input_tokens", "cached_tokens", "output_tokens"}],
+             "media_stream": {"seconds": float, "started_at": float, "ended_at": float}}   # wall clock
+        """
+        return {}
+
+    def _speech_usage(self) -> dict:
+        """The STT and TTS halves of metered_usage for a transport holding ``_stt`` / ``_tts``. A
+        listener that is not a Deepgram STTSession (gpt-live's session) has no audio counter and
+        is left out."""
+        usage: dict = {}
+        stt = getattr(self, "_stt", None)
+        if stt is not None and hasattr(stt, "audio_seconds"):
+            usage["stt"] = {"provider": "deepgram", "model": stt.model, "seconds": stt.audio_seconds}
+        tts = getattr(self, "_tts", None)
+        if tts is not None and hasattr(tts, "characters"):
+            usage["tts"] = {"provider": "deepgram", "voice": tts.voice, "characters": tts.characters}
+        return usage
+
     def transport_analytics(self) -> dict:
         """The gateway's end-of-call counters, as DATA.
 

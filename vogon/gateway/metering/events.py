@@ -1,0 +1,219 @@
+"""Metering events: one record per metered quantity, in ONE format, appended to ONE file.
+
+FORMAT — CloudEvents 1.0, JSON event format (https://github.com/cloudevents/spec), one event per
+line (JSON Lines). It is the envelope usage-metering systems ingest (OpenMeter takes these events
+as they are), so the file can be shipped to one without a translation step. The envelope:
+
+    specversion      "1.0"
+    id               unique per event (a uuid): a consumer de-duplicates on it
+    source           the service that measured it ("data-plane", "post-call-worker", "voice-gateway")
+    type             the class of usage: "metering.llm" | "metering.stt" | "metering.tts" | "metering.telephony"
+    subject          the customer the usage is billed to (OpenMeter's convention for `subject`)
+    time             when the usage ended (RFC 3339, UTC)
+    datacontenttype  "application/json"
+    dataschema       the schema of `data` (METERING_SCHEMA, metering_event.v1.schema.json beside this file)
+    data             the measurement (below)
+
+`data`, the same keys for every class (DATA_FIELDS; `null` where a key does not apply):
+
+    session_id       the call (the gateway's and the turn service's call_id: the same id)
+    customer_id      who is billed (the application's owner_id = the gateway's tenant)
+    workflow_id      the metrics scope the call ran under
+    phase            "live" (during the call) | "post_call" (the worker's jobs after it)
+    service          llm | stt | tts | telephony (the type's last part)
+    provider         whom we pay (fireworks, cerebras, openai, openrouter, deepgram, twilio, ...)
+    item             what was bought: the model, the voice, or the phone item (outbound_minute, ...)
+    task             what it was for (the model call's tag: summary, review_rank, barge_judge, ...); "" when one thing
+    start_time       when the usage began (RFC 3339, UTC)
+    end_time         when it ended
+    duration_ms      end_time - start_time, in whole milliseconds (computed here, never passed in)
+    quantity         how much was used, in `unit`
+    unit             one of UNITS, the same unit for the same kind of quantity everywhere
+    billed_quantity  how much the provider bills for it, in the same unit (a phone leg rounds up to
+                     whole minutes: 215 s used → 240 s billed); equal to quantity when it bills exactly
+    tokens           an llm event's split: {"input", "cached_input", "output"} (cached_input is part of
+                     input); null for the other classes. quantity = input + output.
+    cost_usd         what it cost, priced once from the rate card
+    currency         "USD"
+    pricing          how cost_usd was arrived at (rate_card.py: rate_card, rate_card_estimate, api,
+                     dedicated, self_hosted, unpriced)
+    rate_card        the rate card version it was priced at
+
+Units (UCUM codes, as OpenTelemetry writes them): seconds of time "s" (audio streamed, phone legs,
+media streams, conference participants), "{token}", "{character}". Durations are milliseconds.
+
+ONE FILE. Every process appends to the same file (MeteringLog): each event is a single os.write of
+one complete line on a descriptor opened O_APPEND, which the kernel serializes on a local file
+system, so lines from the turn service, the worker and the gateway never interleave. The path is
+the service's METERING_LOG_PATH (default {storage_base}/metering/metering.jsonl).
+
+THIS FILE IS SHARED. It imports nothing from either service: the voice gateway ships an identical
+copy (vogon/gateway/metering/events.py), and tests/test_rate_cards.py fails when the two differ.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+SPEC_VERSION = "1.0"
+DATA_CONTENT_TYPE = "application/json"
+METERING_SCHEMA = "metering_event.v1.schema.json"
+SCHEMA_FILE = Path(__file__).resolve().parent / "metering_event.v1.schema.json"
+CURRENCY = "USD"
+
+LLM, STT, TTS, TELEPHONY = "llm", "stt", "tts", "telephony"
+SERVICES = (LLM, STT, TTS, TELEPHONY)
+TYPE_PREFIX = "metering."
+
+LIVE, POST_CALL = "live", "post_call"
+PHASES = (LIVE, POST_CALL)
+
+SECONDS, TOKENS, CHARACTERS = "s", "{token}", "{character}"
+UNITS = (SECONDS, TOKENS, CHARACTERS)
+# the one unit each class measures in
+UNIT_OF = {LLM: TOKENS, STT: SECONDS, TTS: CHARACTERS, TELEPHONY: SECONDS}
+
+DATA_FIELDS = ("session_id", "customer_id", "workflow_id", "phase", "service", "provider", "item", "task",
+               "start_time", "end_time", "duration_ms", "quantity", "unit", "billed_quantity", "tokens",
+               "cost_usd", "currency", "pricing", "rate_card")
+
+
+class MeteringEventError(ValueError):
+    """An event that does not meet the format: a bug in the code that measured it."""
+
+
+def _rfc3339(epoch_seconds: float) -> str:
+    return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).isoformat(timespec="milliseconds").replace(
+        "+00:00", "Z")
+
+
+def usage_event(*, source: str, service: str, session_id: str, customer_id: str, workflow_id: str, phase: str,
+                provider: str, item: str, start: float, end: float, quantity: float, price,
+                billed_quantity: float | None = None, task: str = "", tokens: dict | None = None,
+                event_id: str | None = None) -> dict:
+    """One metering event. ``start`` / ``end`` are wall-clock epoch seconds (time.time()); ``price``
+    is the rate card's Price for the quantity (its cost, how it was priced, the card's version). The
+    unit is the class's (UNIT_OF): a caller cannot pick another. Raises MeteringEventError when the
+    event would not meet the format."""
+    if service not in SERVICES:
+        raise MeteringEventError(f"unknown metered service {service!r} (one of {SERVICES})")
+    event = {
+        "specversion": SPEC_VERSION,
+        "id": event_id or uuid.uuid4().hex,
+        "source": source,
+        "type": TYPE_PREFIX + service,
+        "subject": customer_id,
+        "time": _rfc3339(end),
+        "datacontenttype": DATA_CONTENT_TYPE,
+        "dataschema": METERING_SCHEMA,
+        "data": {
+            "session_id": session_id,
+            "customer_id": customer_id,
+            "workflow_id": workflow_id,
+            "phase": phase,
+            "service": service,
+            "provider": provider,
+            "item": item,
+            "task": task,
+            "start_time": _rfc3339(start),
+            "end_time": _rfc3339(end),
+            "duration_ms": int(round((end - start) * 1000)),
+            "quantity": quantity,
+            "unit": UNIT_OF[service],
+            "billed_quantity": quantity if billed_quantity is None else billed_quantity,
+            "tokens": tokens,
+            "cost_usd": round(float(price.cost_usd), 8),
+            "currency": CURRENCY,
+            "pricing": price.pricing,
+            "rate_card": price.version,
+        },
+    }
+    validate(event)
+    return event
+
+
+def validate(event: dict) -> None:
+    """Raise MeteringEventError unless ``event`` meets the format above (the same rules as
+    metering_event.v1.schema.json, checked without a schema library at write time)."""
+    for key in ("specversion", "id", "source", "type", "subject", "time", "datacontenttype", "dataschema", "data"):
+        if key not in event:
+            raise MeteringEventError(f"metering event without {key!r}")
+    data = event["data"]
+    missing = [key for key in DATA_FIELDS if key not in data]
+    if missing:
+        raise MeteringEventError(f"metering event data without {missing}")
+    if event["specversion"] != SPEC_VERSION or not event["id"] or not event["source"]:
+        raise MeteringEventError("metering event envelope incomplete (specversion / id / source)")
+    if data["service"] not in SERVICES or event["type"] != TYPE_PREFIX + data["service"]:
+        raise MeteringEventError(f"metering event type {event['type']!r} does not match service {data['service']!r}")
+    if data["phase"] not in PHASES:
+        raise MeteringEventError(f"metering event phase {data['phase']!r} (one of {PHASES})")
+    if data["unit"] != UNIT_OF[data["service"]]:
+        raise MeteringEventError(f"{data['service']} is measured in {UNIT_OF[data['service']]!r}, not {data['unit']!r}")
+    if not data["session_id"]:
+        raise MeteringEventError("metering event without a session")
+    if not data["provider"] or not data["item"]:
+        raise MeteringEventError("metering event without a provider or an item")
+    if event["subject"] != data["customer_id"]:
+        raise MeteringEventError("metering event subject is not its customer")
+    for key in ("quantity", "billed_quantity", "cost_usd", "duration_ms"):
+        value = data[key]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+            raise MeteringEventError(f"metering event {key} must be a finite number >= 0, got {value!r}")
+    if data["end_time"] < data["start_time"]:
+        raise MeteringEventError("metering event ends before it starts")
+    if (data["tokens"] is None) != (data["service"] != LLM):
+        raise MeteringEventError("tokens is the llm events' split, and only theirs")
+    if data["tokens"] is not None:
+        split = data["tokens"]
+        if set(split) != {"input", "cached_input", "output"}:
+            raise MeteringEventError(f"tokens split must be input / cached_input / output, got {sorted(split)}")
+        if data["quantity"] != split["input"] + split["output"]:
+            raise MeteringEventError("an llm event's quantity is its input + output tokens")
+    if data["currency"] != CURRENCY:
+        raise MeteringEventError(f"metering event currency {data['currency']!r}")
+
+
+class MeteringLog:
+    """The one metering file. ``write`` appends one event as one complete line in a single
+    os.write on an O_APPEND descriptor (no buffered partial writes), so writers in other threads
+    and processes never interleave inside a line. A failed or short write raises."""
+
+    def __init__(self, path: str | os.PathLike) -> None:
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._fd: int | None = None
+
+    def _descriptor(self) -> int:
+        if self._fd is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        return self._fd
+
+    def write(self, event: dict) -> None:
+        validate(event)
+        line = (json.dumps(event, separators=(",", ":"), sort_keys=False) + "\n").encode("utf-8")
+        with self._lock:
+            written = os.write(self._descriptor(), line)
+        if written != len(line):
+            raise OSError(f"metering log {self.path}: short write ({written} of {len(line)} bytes)")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+
+
+def read(path: str | os.PathLike) -> list[dict]:
+    """Every event in a metering file, in the order written (for tests and reports)."""
+    target = Path(path)
+    if not target.exists():
+        return []
+    with target.open(encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]

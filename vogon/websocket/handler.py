@@ -29,7 +29,7 @@ from typing import Literal
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from vogon.gateway import jev, redis_client
+from vogon.gateway import jev, metering, redis_client
 from vogon.gateway.audio.audio_recorder import AudioRecorder
 from vogon.gateway.audio.event_publisher import AudioEventPublisher
 from vogon.gateway.logging_context import call_id_var
@@ -81,19 +81,26 @@ GATEWAY_TASKS = {
 }
 
 
-def _gateway_decision_tracer(call_id: str, workflow_label: str):
-    """A call's tracer for the gateway's own decisions calls (vogon.gateway.jev): their
-    latency, cost and decision metrics under the call's metrics label. A record of a tag
-    this file does not declare is not measured — the turn service traces its own calls."""
+def _gateway_decision_tracer(meter: metering.Session):
+    """A call's tracer for the gateway's own decisions calls (vogon.gateway.jev): each is priced
+    from the rate card and written to the metering log (metering.record_decision_call), and its
+    latency, cost and decision metrics go under the call's metrics label at the same price. A
+    record of a tag this file does not declare is not measured — the turn service traces its own
+    calls. A metering failure is logged as an error; the call carries on."""
     loop = asyncio.get_running_loop()
 
     def trace(record) -> None:
         if record.tag not in GATEWAY_TASKS:
             return
+        try:
+            price = metering.record_decision_call(meter, record)
+        except Exception:  # noqa: BLE001 — logged as an error (above); the call carries on
+            logger.error("Call %s: metering event for decisions call %s not written", meter.session_id,
+                         record.tag, exc_info=True)
+            return
         loop.call_soon_threadsafe(lambda: decision_metrics.emit_for_record(
-            metrics_sink, record, workflow_id=workflow_label, call_id=call_id, tasks=GATEWAY_TASKS,
-            cost_usd=None if record.error else record.cost_usd,
-            pricing="api" if record.cost_usd is not None else "rate"))
+            metrics_sink, record, workflow_id=meter.workflow_id, call_id=meter.session_id, tasks=GATEWAY_TASKS,
+            cost_usd=None if record.error else price.cost_usd, pricing=price.pricing, rate_card=price.version))
     return trace
 
 def _heard_text(dr, text: str) -> str:
@@ -350,6 +357,14 @@ async def handle_call(
             # deployment default), so the transfer never changes voice.
             renders = LineRenders(order, _start.call_config.persona_voice
                                   or settings.deepgram_tts_model)
+            if renders.characters:
+                # every line is requested now, at once: the usage is this instant's
+                _requested_at = time.time()
+                try:
+                    metering.meter_tts(_meter[0], voice=renders.voice, characters=renders.characters,
+                                       start=_requested_at, end=_requested_at)
+                except Exception:  # noqa: BLE001 — logged as an error; the transfer carries on
+                    logger.error("Call %s: metering of the transfer lines failed", session.call_id, exc_info=True)
             # Twilio discards audio it still buffers when the call is
             # redirected: the caller must have HEARD the handoff line first.
             await transport.wait_playout_heard(_HANDOFF_HEARD_CAP_SEC)
@@ -448,6 +463,10 @@ async def handle_call(
     # The metric label from CallConfig.workflow_id, set once start_call
     # returns (one-slot holder: _send_with_metrics closes over it above).
     _workflow_label = [""]
+    # Whom the call's metered usage belongs to (metering.Session), and when the call began on the
+    # wall clock: set when start_call returns, before the transport exists.
+    _meter: list = [None]
+    _call_started_at = [0.0]
 
     def _build_transport(cfg: CallConfig) -> BaseTransport:
         """The gateway's one job at the start of a call: build the transport
@@ -609,7 +628,13 @@ async def handle_call(
         # detector's recording question) reach the metrics through a per-call
         # tracer — set before the transport and its tasks start, so they
         # inherit it.
-        jev.set_tracer(_gateway_decision_tracer(session.call_id, _workflow_label[0]))
+        # The customer billed: the gateway's tenant (the standalone service's record), else the
+        # monolith's owner_id — the same id (the application creates the call under tenant=owner_id).
+        _meter[0] = metering.Session(session_id=session.call_id,
+                                     customer_id=str(config.get("tenant") or config.get("owner_id") or ""),
+                                     workflow_id=_workflow_label[0])
+        _call_started_at[0] = time.time()
+        jev.set_tracer(_gateway_decision_tracer(_meter[0]))
         # Recording policy (M1 item 8): the APPLICATION decides IF this call
         # is recorded (CallConfig.recording); absent policy = record (today's
         # behavior). The gateway decides how/where (the artifact stores).
@@ -942,6 +967,14 @@ async def handle_call(
     finally:
         if transport is not None:
             await transport.close()
+            # What the call used of the paid services the transport drives (STT seconds, TTS
+            # characters, media stream minutes), priced from the rate card. A failure here must not
+            # cost the call its teardown: it is logged as an error and the teardown carries on.
+            try:
+                metering.meter_call(_meter[0], transport.metered_usage(), start=_call_started_at[0], end=time.time())
+            except Exception:  # noqa: BLE001
+                logger.error("Call %s: metering failed — its STT/TTS/stream usage has no row",
+                             session.call_id, exc_info=True)
         if _audio_publisher is not None:
             await _audio_publisher.close()
         # Recording finalizes at SOCKET CLOSE (M1 item 4/8 — the turn side

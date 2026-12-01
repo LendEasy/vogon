@@ -80,13 +80,16 @@ def _answers(record, decider: str) -> dict:
 
 
 def emit_for_record(sink, record, *, workflow_id: str, call_id: str, tasks: dict[str, TaskSpec],
-                    cost_usd: float | None, pricing: str) -> None:
+                    cost_usd: float | None, pricing: str, rate_card: str = "") -> None:
     """The metrics of one traced model call (see the module docstring). ``cost_usd`` is the
-    caller's pricing of the record (None when it failed: a failed call is timed, not metered)."""
+    caller's pricing of the record (None when it failed: a failed call is timed, not metered);
+    ``pricing`` says how it was priced and ``rate_card`` the version of the card it was priced at."""
     spec = task_for(record.tag, tasks)
     decider = "jev" if getattr(record, "backend", "") == "jev" else "llm"
     status = "error" if record.error else "ok"
     task_tags = dict(task=spec.task, task_kind=spec.kind, model=record.model, decider=decider, status=status)
+    if rate_card:
+        task_tags["rate_card"] = rate_card
     if record.error:
         sink.emit_llm_failure(workflow_id, record.latency_ms, agent_id="", call_type=record.tag, instance_id=call_id,
                               pricing=pricing, **task_tags)

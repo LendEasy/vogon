@@ -10,6 +10,7 @@ python-dotenv==1.0.1
 python-multipart>=0.0.9
 httpx==0.28.1
 deepgram-sdk==6.0.1
+PyYAML>=6
 twilio>=9.0.0
 speexdsp @ git+https://github.com/xiongyihui/speexdsp-python.git
 webrtcvad>=2.0.10

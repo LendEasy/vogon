@@ -44,6 +44,7 @@ import time
 import wave
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from time import time as wall_clock  # the metering interval's clock (tests stub `time` for monotonic)
 
 from fastapi import WebSocket
 
@@ -58,6 +59,7 @@ from vogon.gateway.transport.aec import AECProcessor, create_aec
 from vogon.gateway.transport.ambience import AmbienceConfig, TypingState, build_mixer
 from vogon.gateway.transport.audio_event_log import AudioEventLog
 from vogon.gateway.transport.barge_gate import BargeGate, BargeGateConfig, make_confirm_frame
+from vogon.gateway.transport.barge_judge import JudgeUsage
 from vogon.gateway.transport.barge_semantics import (
     DECISIVE_HEURISTICS,
     classify_barge,
@@ -149,6 +151,7 @@ class TwilioTransport(BaseTransport):
         self._ws = ws
         self._send_raw = send_raw          # puts raw JSON str on the priority send queue
         self._call_id = call_id
+        self._judge_usage = JudgeUsage()   # the barge judge's tokens over the call (metered_usage)
         # Barge policy (M1 item 9): the APPLICATION supplies the break-through
         # vocabulary and the judge switch via CallConfig.barge_policy; the
         # gateway ships no domain phrases of its own.
@@ -788,6 +791,7 @@ class TwilioTransport(BaseTransport):
         # If the websocket_twilio handler already consumed the start event
         # (to authenticate via callSid), use it directly instead of re-reading.
         if self._pre_read_start:
+            self._stream_started_at = wall_clock()      # the metering event's interval
             self._stream_sid = (
                 self._pre_read_start.get("streamSid")
                 or self._pre_read_start.get("start", {}).get("streamSid")
@@ -830,6 +834,7 @@ class TwilioTransport(BaseTransport):
                     # placement anchor; see AudioRecorder.set_stream_epoch.
                     if self._recorder is not None:
                         self._recorder.set_stream_epoch(time.monotonic())
+                    self._stream_started_at = wall_clock()      # the metering event's interval
                     # streamSid is at the top level in newer protocol versions
                     self._stream_sid = (
                         msg.get("streamSid")
@@ -846,7 +851,24 @@ class TwilioTransport(BaseTransport):
         except Exception as exc:
             logger.error("Twilio: error waiting for start event: %s", exc)
 
+    def metered_usage(self) -> dict:
+        """STT seconds, TTS characters, and how long Twilio's media stream carried the call (from
+        its start event to close): the Media Streams minutes."""
+        usage = self._speech_usage()
+        judge = getattr(self, "_judge_usage", None)
+        if judge is not None and judge.calls:
+            usage["llm"] = [{"provider": "cerebras", "model": settings.cerebras_model, "tag": "barge_judge",
+                             "calls": judge.calls, "input_tokens": judge.input_tokens,
+                             "cached_tokens": judge.cached_tokens, "output_tokens": judge.output_tokens}]
+        started = getattr(self, "_stream_started_at", None)
+        if started is not None:
+            ended = getattr(self, "_stream_ended_at", None) or wall_clock()
+            usage["media_stream"] = {"seconds": max(0.0, ended - started), "started_at": started, "ended_at": ended}
+        return usage
+
     async def close(self) -> None:
+        if getattr(self, "_stream_started_at", None) is not None and getattr(self, "_stream_ended_at", None) is None:
+            self._stream_ended_at = wall_clock()
         if self._floor is not None:
             await self._floor.close()
         if self._line is not None:
@@ -1918,7 +1940,7 @@ class TwilioTransport(BaseTransport):
                     heard, unheard = self._playout_heard_split()
                     llm_future = loop.run_in_executor(
                         None, classify_barge,
-                        judged_text, heard, unheard, self._last_speak_text,
+                        judged_text, heard, unheard, self._last_speak_text, self._judge_usage.add,
                     )
                     llm_started_at = time.monotonic()
                 if llm_future is not None:
@@ -2019,6 +2041,7 @@ class TwilioTransport(BaseTransport):
                 llm_v = await asyncio.wait_for(
                     loop.run_in_executor(
                         None, classify_barge, text, heard, unheard, self._last_speak_text,
+                        self._judge_usage.add,
                     ),
                     timeout=settings.semantic_barge_llm_timeout_ms / 1000.0,
                 )

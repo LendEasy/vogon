@@ -300,7 +300,7 @@ class FloorController:
             try:
                 request = asyncio.get_running_loop().run_in_executor(
                     None, classify_floor, e.text, heard, unheard,
-                    self.t._last_speak_text, self.history(e))
+                    self.t._last_speak_text, self.history(e), self.t._judge_usage.add)
                 decision = await asyncio.wait_for(asyncio.shield(request), settings.semantic_barge_llm_timeout_ms/1000)
                 reason = 'classifier_result'
             except asyncio.TimeoutError:

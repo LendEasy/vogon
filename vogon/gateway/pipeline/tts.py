@@ -121,6 +121,9 @@ def _strip_wav_header(data: bytes) -> bytes:
 class TTSClient:
     # set per instance in __init__; a class default keeps a client built without __init__ on /v1
     _flux = None
+    # characters sent for synthesis over the client's life (every request, a retry included): what
+    # the provider bills; the transport meters it at call end (vogon/gateway/metering)
+    characters = 0
 
     def __init__(
         self,
@@ -131,6 +134,7 @@ class TTSClient:
     ):
         self._client = AsyncDeepgramClient(api_key=settings.deepgram_api_key)
         self._voice = voice or settings.deepgram_tts_model
+        self.characters = 0
         self._encoding = encoding
         self._sample_rate = sample_rate
         self._ws_client = None
@@ -140,6 +144,10 @@ class TTSClient:
         self._flux = (FluxSpeech(self._voice, encoding, sample_rate, settings.deepgram_api_key,
                                  _CANCEL_DRAIN_TIMEOUT)
                       if is_flux_voice(self._voice) else None)
+
+    @property
+    def voice(self) -> str:
+        return self._voice
 
     async def open(self) -> None:
         """Open a persistent WebSocket TTS connection for the duration of a call."""
@@ -251,6 +259,7 @@ class TTSClient:
         only on the stream's very first audio chunk. Stops after the LAST
         segment's Flushed.
         """
+        self.characters += sum(len(s) for s in segments)
         if self._flux:
             async for item in self._flux.stream_segments(segments):
                 yield item
@@ -306,6 +315,7 @@ class TTSClient:
 
         Raises RuntimeError if open() has not been called.
         """
+        self.characters += len(text)
         if self._flux:
             async for item in self._flux.stream(text):
                 yield item

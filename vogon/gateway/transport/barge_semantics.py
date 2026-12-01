@@ -253,7 +253,7 @@ class FloorDecision(BaseModel):
     decision: Literal['CONTINUE', 'YIELD', 'UNCERTAIN']
 
 
-def classify_floor(text: str, heard: str, unheard: str, line: str, history: list) -> str:
+def classify_floor(text: str, heard: str, unheard: str, line: str, history: list, on_usage=None) -> str:
     """Three-way decision; transport owns timeouts, policy and stale rejection."""
 
     system = (
@@ -270,7 +270,7 @@ def classify_floor(text: str, heard: str, unheard: str, line: str, history: list
     try:
         result = barge_judge.judge_json(system, json.dumps(dict(
             text=text, heard=heard, unheard=unheard, agent_line=line, attempts=history,
-        )), max_tokens=1024)
+        )), max_tokens=1024, on_usage=on_usage)
         return FloorDecision(**result).decision
     except Exception:
         logger.warning('Floor classifier unavailable', exc_info=True)
@@ -321,6 +321,7 @@ def classify_barge(
     heard_text: str,
     unheard_text: str,
     last_agent_line: str,
+    on_usage=None,
 ) -> str | None:
     """One Cerebras verdict call. SYNCHRONOUS — the caller MUST run this in an
     executor under an explicit timeout (semantic_barge_llm_timeout_ms); this
@@ -341,7 +342,7 @@ def classify_barge(
         # Cerebras empty-content failure. Worst spend observed at 1024 was
         # 380 completion tokens; latency was unchanged (median ~300 ms).
         from vogon.gateway.transport import barge_judge  # noqa: PLC0415 — fail-open: needs the Cerebras SDK
-        raw = barge_judge.judge_json(_SYSTEM, user_msg, max_tokens=1024)
+        raw = barge_judge.judge_json(_SYSTEM, user_msg, max_tokens=1024, on_usage=on_usage)
         return BargeVerdictSignal(**raw).verdict
     except Exception as exc:  # noqa: BLE001 — any failure = heuristic fallback
         logger.warning("barge_verdict LLM failed (%s) — falling back", exc)

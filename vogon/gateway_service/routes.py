@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, field_validator
 from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 
-from vogon.gateway import redis_client
+from vogon.gateway import metering, redis_client
 from vogon.gateway.audio.audio_timeline import build_timeline_from_dir
 from vogon.gateway.logging_context import call_id_var
 from vogon.gateway.settings import settings
@@ -35,6 +35,7 @@ from vogon.gateway_service.config import (
 from vogon.gateway_service.escalation import callbacks as esc_callbacks
 from vogon.gateway_service.escalation.state import (
     RedisTransferStore,
+    get_transfer,
     use_transfer_store,
 )
 from vogon.gateway_service.escalation.transfer import TransferOrchestrator
@@ -325,7 +326,43 @@ async def twilio_status(request: Request):
     if state:
         await store().transition(rec.tenant, rec.call_id, state)
         await _relay_status(rec, state)
+    if status == "completed":
+        # A metering failure is logged as an error, never answered to Twilio as one: a 5xx makes
+        # Twilio retry the callback, and the leg would be metered twice.
+        try:
+            _meter_call_leg(rec, form)
+        except Exception:  # noqa: BLE001 — logged as an error (above)
+            logger.error("call %s: its phone leg was not metered", rec.call_id, exc_info=True)
     return {"ok": True}
+
+
+def _metrics_label(rec: CallSessionRecord) -> str:
+    """The metrics scope of a call: {tenant}/{route}, as the call's own rows are written (§2.6)."""
+    return f"{rec.tenant}/{rec.route}" if rec.route else rec.tenant
+
+
+def _billed_seconds(form: dict) -> float:
+    """Twilio's own duration of a completed leg (CallDuration, whole seconds): what it bills on."""
+    try:
+        return float(form.get("CallDuration") or 0)
+    except (TypeError, ValueError):
+        logger.error("Twilio status with an unreadable CallDuration %r", form.get("CallDuration"))
+        return 0.0
+
+
+def _metering_session(rec: CallSessionRecord) -> metering.Session:
+    """Whom a call's metered usage belongs to: the call, its tenant (the customer billed), its metrics scope."""
+    return metering.Session(session_id=rec.call_id, customer_id=rec.tenant, workflow_id=_metrics_label(rec))
+
+
+def _meter_call_leg(rec: CallSessionRecord, form: dict) -> None:
+    """The call's own phone leg, metered from Twilio's completed status: outbound when we dialled
+    (Direction outbound-*), else an inbound local-number leg. It ended as the status arrived and
+    began CallDuration seconds before. The media stream's minutes are the driver's (the transport
+    knows how long the stream ran)."""
+    item = "outbound_minute" if str(form.get("Direction") or "").startswith("outbound") else "inbound_local_minute"
+    seconds, ended = _billed_seconds(form), time.time()
+    metering.meter_telephony(_metering_session(rec), item=item, seconds=seconds, start=ended - seconds, end=ended)
 
 
 async def _relay_status(rec: CallSessionRecord, state: str) -> None:
@@ -471,9 +508,37 @@ async def esc_status(call_sid: str, request: Request):
     form = dict(await request.form())
     if not _twilio_signed(request, form):
         raise HTTPException(status_code=403, detail="bad Twilio signature")
+    try:
+        await _meter_agent_leg(call_sid, form)
+    except Exception:  # noqa: BLE001 — logged, never a 5xx Twilio would retry (and meter twice)
+        logger.error("agent leg %s of %s was not metered", form.get("CallSid"), call_sid, exc_info=True)
     return await esc_callbacks.status_body(
         call_sid, str(form.get("CallStatus") or ""), escalation_orchestrator(),
         agent_call_sid=str(form.get("CallSid") or ""))
+
+
+async def _meter_agent_leg(call_sid: str, form: dict) -> None:
+    """A warm-transfer agent leg that ended: its own outbound minutes (Twilio's CallDuration) and,
+    when it connected, the conference participant-minutes of both sides. The conference sends no
+    join/leave callbacks, so those are derived from the transfer's timestamps: the caller from hold
+    to now, the agent from connection to now."""
+    if str(form.get("CallStatus") or "") != "completed":
+        return
+    rec = await store().get_by_provider_id(call_sid)
+    if rec is None:
+        logger.error("agent leg %s ended for an unknown call %s: its minutes have no row",
+                     form.get("CallSid"), call_sid)
+        return
+    meter = _metering_session(rec)
+    now, seconds = time.time(), _billed_seconds(form)
+    metering.meter_telephony(meter, item="outbound_minute", seconds=seconds, start=now - seconds, end=now)
+    state = await get_transfer(call_sid)
+    if state is not None and state.connected and state.connected_utc:
+        if state.hold_started_utc:
+            metering.meter_telephony(meter, item="conference_participant_minute",
+                                     seconds=now - state.hold_started_utc, start=state.hold_started_utc, end=now)
+        metering.meter_telephony(meter, item="conference_participant_minute",
+                                 seconds=now - state.connected_utc, start=state.connected_utc, end=now)
 
 
 # ── The WS endpoints — resolve against the store, then drive the driver ─────
@@ -495,8 +560,9 @@ def _session_config(rec: CallSessionRecord) -> dict:
         "app_payload": rec.app_payload,
         "turn_service": {"base_url": rec.app_base_url,
                          "auth_token": rec.app_auth_token},
-        "metrics_label": f"{rec.tenant}/{rec.route}" if rec.route
-                         else rec.tenant,
+        "metrics_label": _metrics_label(rec),
+        # the customer the call's metered usage is billed to (vogon/gateway/metering)
+        "tenant": rec.tenant,
         # Gateway-mode escalation: callbacks land on the GATEWAY's public
         # surface (rides the /gw/ nginx location).
         "escalation_callback": {

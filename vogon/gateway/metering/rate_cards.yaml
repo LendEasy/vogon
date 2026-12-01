@@ -1,0 +1,137 @@
+# Rate cards: what each paid service we call charges, as its provider publishes it.
+#
+# ONE FILE, READ BY BOTH SERVICES. The turn service reads this copy (settings.rate_cards_path);
+# the voice gateway ships an identical copy (voice-gateway/vogon/gateway/metering/rate_cards.yaml)
+# because each service builds from its own tree. tests/test_rate_cards.py fails when the two
+# differ, so change both in the same commit. Production may point RATE_CARDS_PATH at a file
+# under /etc/codelexin/ instead.
+#
+# Every metered cost row carries `rate_card` = this file's `version`, so a figure can always be
+# traced to the rates it was priced at. Bump `version` whenever a rate changes.
+#
+# How a row is priced (`pricing` tag on the row):
+#   rate_card           priced from an entry below at its published list rate
+#   rate_card_estimate  the entry has no published price of its own; priced at the rate named in
+#                       its note (an estimate, labelled as one)
+#   api                 the provider reported the cost itself (OpenRouter's usage.cost)
+#   dedicated           a dedicated deployment, billed per GPU-hour, not per token: no per-call cost
+#   self_hosted         our own hardware: no per-call cost
+#   unpriced            no entry matches: cost 0 and an error in the log. Add the entry.
+#
+# Matching: an entry matches a model/voice id exactly (`id`), by `prefix`, or when the id `contains`
+# a string. The first match wins, so the specific entries come first.
+
+version: "2026-12-01"
+currency: USD
+
+llm:
+  fireworks:
+    source: https://fireworks.ai/pricing
+    read: "2026-12-01"
+    models:
+      - id: accounts/fireworks/models/deepseek-v4p1-flash-1017
+        input_per_1m: 0.30
+        cached_input_per_1m: 0.006
+        output_per_1m: 1.20
+        note: "DeepSeek V4.1 Flash 1017, Serverless Standard. Priority is 0.375 / 0.0075 / 1.50."
+      - id: accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast
+        input_per_1m: 0.30
+        cached_input_per_1m: 0.006
+        output_per_1m: 1.20
+        basis: estimate
+        note: "Ultra-fast mode has no published price ('in preview, talk to us'): priced at Standard."
+      - contains: "#accounts/ullas-sankhla/deployments/"
+        basis: dedicated
+        note: "Any model served from one of our dedicated deployments (model#deployment), base or
+          fine-tuned, is billed per GPU-hour (On Demand H100 / H200 8.00/hr, B200 13.00/hr, per
+          GPU-second; scale to zero after one idle hour), not per token."
+      - prefix: accounts/ullas-sankhla/
+        basis: dedicated
+        note: "Our fine-tuned models: they run on dedicated deployments (above)."
+  cerebras:
+    source: https://inference-docs.cerebras.ai/models/overview
+    read: "2026-12-01"
+    models:
+      - id: gpt-oss-120b
+        input_per_1m: 0.35
+        cached_input_per_1m: 0.35
+        output_per_1m: 0.75
+        note: "Developer pay-as-you-go. No cached-input rate is published: cached tokens at the input rate."
+      - id: qwen-3.8-27b
+        input_per_1m: 0.99
+        cached_input_per_1m: 0.99
+        output_per_1m: 1.49
+        note: "Developer pay-as-you-go. No cached-input rate is published: cached tokens at the input rate."
+  openai:
+    source: https://developers.openai.com/api/docs/pricing
+    read: "2026-12-01"
+    models:
+      - id: gpt-6.1-sol
+        input_per_1m: 2.00
+        cached_input_per_1m: 0.10
+        output_per_1m: 10.00
+        note: "Standard tier, short context (up to 272K input tokens). Long context is 4.00 / 0.20 / 15.00."
+  openrouter:
+    source: https://openrouter.ai/pricing
+    read: "2026-12-01"
+    models:
+      - prefix: ""
+        basis: api
+        note: "Each response reports its cost (usage.cost) at the provider's list price. The 5.5%
+          platform fee is charged when credits are bought, not per request."
+  local:
+    source: ""
+    read: "2026-12-01"
+    models:
+      - prefix: ""
+        basis: self_hosted
+        note: "The local OpenAI-compatible shim (settings.llm_local_base_url): our own GPU."
+
+speech_to_text:
+  deepgram:
+    source: https://deepgram.com/pricing
+    read: "2026-12-01"
+    models:
+      - id: flux-general-en
+        per_minute: 0.0065
+        note: "Flux streaming, English, pay-as-you-go, marked promo with no end date (regular 0.0077;
+          Growth 0.0057). Billed on the audio streamed."
+
+text_to_speech:
+  deepgram:
+    source: https://deepgram.com/pricing
+    read: "2026-12-01"
+    models:
+      - prefix: aura-2-
+        per_1k_characters: 0.030
+        note: "Aura-2, pay-as-you-go (Growth 0.027). Billed per character sent for synthesis."
+      - prefix: flux-
+        per_1k_characters: 0.045
+        note: "Flux TTS, pay-as-you-go (Growth 0.0405). The pricing page does not name the /v2/speak
+          endpoint; flux-* voices are the ones we send there."
+
+telephony:
+  twilio:
+    source: https://www.twilio.com/en-us/voice/pricing/us
+    read: "2026-12-01"
+    billing_increment_seconds: 60
+    items:
+      outbound_minute:
+        per_minute: 0.0140
+        note: "Programmable Voice, make calls, United States and Canada. 'Pricing current as of October 2026.'"
+      inbound_local_minute:
+        per_minute: 0.0085
+        note: "Receive calls on a local number (plus 1.15 per number per month, not metered per call)."
+      media_stream_minute:
+        per_minute: 0.0044
+        note: "Media Streams: the <Connect><Stream> leg that carries the call's audio to the gateway."
+      conference_participant_minute:
+        per_minute: 0.0018
+        note: "https://www.twilio.com/en-us/voice/conference/pricing, US. Whether the participant's call-leg
+          minute is charged on top is not stated on either page; the leg is metered separately."
+
+storage:
+  aws_s3:
+    source: ""
+    read: "2026-12-01"
+    note: "Off by default (s3_enabled=False). Not priced per call."

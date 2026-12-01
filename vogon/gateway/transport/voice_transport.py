@@ -130,6 +130,9 @@ class VoiceTransport(BaseTransport):
         if self._clocks is not None:
             self._clocks.start()
 
+    def metered_usage(self) -> dict:
+        return self._speech_usage()
+
     async def close(self) -> None:
         if self._clocks is not None:
             await self._clocks.stop()

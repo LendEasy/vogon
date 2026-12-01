@@ -90,9 +90,13 @@ class LineRenders:
         self.texts = {k: v for k, v in line_texts(order).items() if v.strip()}
         self.failed: dict[str, str] = {}
         self._tasks: dict[str, asyncio.Task] = {}
+        # the characters sent for synthesis (every line is requested at once, played or not): what
+        # the provider bills, metered by the driver
+        self.characters = 0
         if not voice:
             self.failed = {k: "no persona voice" for k in self.texts}
             return
+        self.characters = sum(len(text) for text in self.texts.values())
         for name, text in self.texts.items():
             self._tasks[name] = asyncio.create_task(self._one(render, text))
 
