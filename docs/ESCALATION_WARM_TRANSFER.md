@@ -40,10 +40,10 @@ own session is over (§4).
 
 ```
 TURN SERVICE (meaning)                          GATEWAY (mechanics)
-  decides WHEN: an edge with                      performs the order: hold, dial,
-  reason "escalated" finalizes the call           whisper, bridge, ladder, fallback
-  composes the order: targets + policy            renders the lines in the persona voice
-  from config, the handoff summary of             owns every Twilio callback
+  decides WHEN: the engine asks the tool          performs the order: hold, dial,
+  broker for the escalation tool, then ends       whisper, bridge, ladder, fallback
+  "escalated"; composes the order: targets        renders the lines in the persona voice
+  + policy, the handoff summary of                owns every Twilio callback
   the call so far                                 holds the transfer state
   records ORDERED / RESULT, and appends           reports the initiation outcome and
   the post-call facts to the call log             every post-call fact
@@ -51,18 +51,23 @@ TURN SERVICE (meaning)                          GATEWAY (mechanics)
 
 **A workflow opts in** with three things and no code:
 
-1. an edge to `end` with `"reason": "escalated"` — usually from a node of type
-   `escalation` (the generic `EscalationAgent`, `app/framework/agents/escalation.py`),
-   but any edge with that reason works (`app/turns/executor.py`, `finalize_reason == "escalated"`);
-2. **a declared route to that node**: `"TRANSFER_REQUEST": {"route": "terminating",
-   "target": "escalation"}` in `planner.intents`. The planner cannot synthesise a
-   terminating route (it does not know the node's name), and a declared
-   `intents` block REPLACES the synthesised table — so a workflow on the legacy
-   flat planner keys must write its whole table out (the fork now does).
-   `appointment_booking` and `appointment_booking_fork` shipped with the node,
-   the classifier prompt describing the intent, and no route: the request was
-   labelled and went nowhere (found 2026-10-01; pinned by
-   `test_every_escalation_node_has_a_declared_transfer_route`);
+1. **the escalation tool bound** in the workflow's `tools` (2026-11-30): an on-demand,
+   side-effecting binding of the platform's `EscalationTool` (`data-plane/app/tools/escalation.py`),
+   `{"id": "escalation_tool", "tool_class": "EscalationTool", "trigger": "on_demand",
+   "side_effect": true}`. The engine asks for it mid-turn (`tool_call("escalation_tool",
+   {"reason": ...})`), so the transfer passes the **tool broker**: run at most once per idempotency
+   record (a retried turn gets the same `escalation_id`), never on a speculative turn, its TOOL rows
+   on the ledger. Its answer is the order as placed — id, reason, the enabled targets — or a
+   refusal when no target can be dialled, which the engine handles (the GPT agent offers a
+   callback; the ladders' `human_callback` asks for the callback time);
+2. **the turn ends `escalated`** on that order. The platform records the tool's answer
+   (`escalation_summary.record_order`, store key `escalation/order`, stamped with the turn) and
+   composes the gateway's order from it before the turn commits. An `escalated` end with no order
+   recorded THIS turn is refused as the engine's defect (`EscalationNotOrdered`, the error
+   policy answers and nothing is dialled), and a composition that raises fails the request with
+   nothing committed. Before 2026-11-30 the end reason alone ordered a dial, with no binding, no
+   idempotency and no TOOL row, and a failed composition still ended the call as escalated with no
+   order (`tests/test_escalation_brokered.py`);
 3. control-plane rows for that owner + workflow: `escalation_config` (hold
    message, voicemail script, callback message, agent timeout, hold music,
    the proactive offer's switch and threshold; `summary_fields` is no longer read,
