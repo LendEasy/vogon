@@ -221,7 +221,7 @@ class TestOnlyDistressAndAGoodbyeAreLeftInSilence:
         """The hold pool plays on time alone, after "Yes, I have a moment." as often as
         after a request: no line in it may claim to be looking at or checking something."""
         hold = _artifact().beats["hold"]
-        assert sorted(hold) == ["Bear with me.", "Just a moment.", "One moment.", "One second."]
+        assert sorted(hold) == ["Bear with me.", "Just a moment.", "Just a second.", "One moment please.", "One moment.", "One second."]
         assert "Still with you." not in hold, "that line is for a caller already waiting"
 
     def test_an_unsure_read_still_gets_a_beat(self, monkeypatch):
