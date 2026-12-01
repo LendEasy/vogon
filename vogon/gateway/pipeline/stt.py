@@ -169,7 +169,13 @@ class STTSession:
         if words:
             scores = [getattr(w, "confidence", None) for w in words if getattr(w, "confidence", None) is not None]
             if scores:
-                return sum(scores) / len(scores)
+                # Added left to right on every Python: since 3.12 sum() of floats is compensated, so
+                # the same words averaged to 0.8625 on 3.12 and 0.8624999999999999 on 3.10/3.11 (and
+                # in the Rust port's parity check). One order, one answer.
+                total = 0.0
+                for score in scores:
+                    total += score
+                return total / len(scores)
         return 1.0
 
     # ── Event handlers ────────────────────────────────────────────────────────

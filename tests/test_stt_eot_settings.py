@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from vogon.gateway.pipeline.stt import STTSession
@@ -120,3 +121,13 @@ class TestTwilioTransportEotWiring:
         assert captured["eager_eot_threshold"] == settings.deepgram_phone_eager_eot_threshold
         assert captured["on_eager_end"] is not None
         assert captured["on_turn_resumed"] is not None
+
+
+def test_word_confidence_is_the_same_on_every_python():
+    """The words' mean confidence is added left to right, not with sum(): since Python 3.12 sum()
+    of floats is compensated, and these four words averaged to 0.8625 on 3.12 but
+    0.8624999999999999 on 3.10/3.11 and in the Rust port, failing its parity check on 3.12."""
+    session = STTSession(on_interim=None, on_final=None)
+    words = [SimpleNamespace(confidence=c) for c in (0.9, 0.9, 0.75, 0.9)]
+    assert session._word_confidence(words) == ((0.9 + 0.9) + 0.75 + 0.9) / 4 == 0.8624999999999999
+    assert session._word_confidence([]) == 1.0
