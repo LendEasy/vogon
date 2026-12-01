@@ -1,43 +1,45 @@
 """Metering events: one record per metered quantity, in ONE format, appended to ONE file.
 
+A metering event says what was USED, never what it cost: pricing is the billing worker's
+(app/billing, after the call ends, from the one rate card there). Every process that measures
+usage (the turn service, the post-call worker, both voice gateways) appends to the same log, so
+lines from many calls and accounts interleave; the billing worker picks out one call's lines.
+
 FORMAT — CloudEvents 1.0, JSON event format (https://github.com/cloudevents/spec), one event per
 line (JSON Lines). It is the envelope usage-metering systems ingest (OpenMeter takes these events
-as they are), so the file can be shipped to one without a translation step. The envelope:
+as they are). The envelope:
 
     specversion      "1.0"
     id               unique per event (a uuid): a consumer de-duplicates on it
     source           the service that measured it ("data-plane", "post-call-worker", "voice-gateway")
     type             the class of usage: "metering.llm" | "metering.stt" | "metering.tts" | "metering.telephony"
-    subject          the customer the usage is billed to (OpenMeter's convention for `subject`)
+    subject          the customer the usage belongs to (OpenMeter's convention for `subject`)
     time             when the usage ended (RFC 3339, UTC)
     datacontenttype  "application/json"
-    dataschema       the schema of `data` (METERING_SCHEMA, metering_event.v1.schema.json beside this file)
+    dataschema       the schema of `data` (METERING_SCHEMA, metering_event.v2.schema.json beside this file)
     data             the measurement (below)
 
 `data`, the same keys for every class (DATA_FIELDS; `null` where a key does not apply):
 
     session_id       the call (the gateway's and the turn service's call_id: the same id)
-    customer_id      who is billed (the application's owner_id = the gateway's tenant)
+    customer_id      the account (the application's owner_id = the gateway's tenant)
     workflow_id      the metrics scope the call ran under
     phase            "live" (during the call) | "post_call" (the worker's jobs after it)
     service          llm | stt | tts | telephony (the type's last part)
-    provider         whom we pay (fireworks, cerebras, openai, openrouter, deepgram, twilio, ...)
-    item             what was bought: the model, the voice, or the phone item (outbound_minute, ...)
+    provider         whose service was used (fireworks, cerebras, openai, openrouter, deepgram, twilio, ...)
+    item             what was used: the model, the voice, or the phone item (outbound_minute, ...)
     task             what it was for (the model call's tag: summary, review_rank, barge_judge, ...); "" when one thing
     start_time       when the usage began (RFC 3339, UTC)
     end_time         when it ended
     duration_ms      end_time - start_time, in whole milliseconds (computed here, never passed in)
-    quantity         how much was used, in `unit`
+    quantity         how much was used, in `unit` (a phone leg: the seconds connected, before any rounding)
     unit             one of UNITS, the same unit for the same kind of quantity everywhere
-    billed_quantity  how much the provider bills for it, in the same unit (a phone leg rounds up to
-                     whole minutes: 215 s used → 240 s billed); equal to quantity when it bills exactly
     tokens           an llm event's split: {"input", "cached_input", "output"} (cached_input is part of
                      input); null for the other classes. quantity = input + output.
-    cost_usd         what it cost, priced once from the rate card
-    currency         "USD"
-    pricing          how cost_usd was arrived at (rate_card.py: rate_card, rate_card_estimate, api,
-                     dedicated, self_hosted, unpriced)
-    rate_card        the rate card version it was priced at
+    provider_reported_cost_usd
+                     the cost the provider itself reported for this usage (OpenRouter returns one per
+                     call), as measured; null when the provider reports none. The billing worker uses
+                     it for a provider the rate card prices by its API.
 
 Units (UCUM codes, as OpenTelemetry writes them): seconds of time "s" (audio streamed, phone legs,
 media streams, conference participants), "{token}", "{character}". Durations are milliseconds.
@@ -48,7 +50,8 @@ system, so lines from the turn service, the worker and the gateway never interle
 the service's METERING_LOG_PATH (default {storage_base}/metering/metering.jsonl).
 
 THIS FILE IS SHARED. It imports nothing from either service: the voice gateway ships an identical
-copy (vogon/gateway/metering/events.py), and tests/test_rate_cards.py fails when the two differ.
+copy (vogon/gateway/metering/events.py), the Rust gateway a port (vogon-rust crates/metering), and
+tests/test_rate_cards.py fails when the Python copies differ.
 """
 from __future__ import annotations
 
@@ -62,9 +65,8 @@ from pathlib import Path
 
 SPEC_VERSION = "1.0"
 DATA_CONTENT_TYPE = "application/json"
-METERING_SCHEMA = "metering_event.v1.schema.json"
-SCHEMA_FILE = Path(__file__).resolve().parent / "metering_event.v1.schema.json"
-CURRENCY = "USD"
+METERING_SCHEMA = "metering_event.v2.schema.json"
+SCHEMA_FILE = Path(__file__).resolve().parent / "metering_event.v2.schema.json"
 
 LLM, STT, TTS, TELEPHONY = "llm", "stt", "tts", "telephony"
 SERVICES = (LLM, STT, TTS, TELEPHONY)
@@ -79,8 +81,7 @@ UNITS = (SECONDS, TOKENS, CHARACTERS)
 UNIT_OF = {LLM: TOKENS, STT: SECONDS, TTS: CHARACTERS, TELEPHONY: SECONDS}
 
 DATA_FIELDS = ("session_id", "customer_id", "workflow_id", "phase", "service", "provider", "item", "task",
-               "start_time", "end_time", "duration_ms", "quantity", "unit", "billed_quantity", "tokens",
-               "cost_usd", "currency", "pricing", "rate_card")
+               "start_time", "end_time", "duration_ms", "quantity", "unit", "tokens", "provider_reported_cost_usd")
 
 
 class MeteringEventError(ValueError):
@@ -93,13 +94,12 @@ def _rfc3339(epoch_seconds: float) -> str:
 
 
 def usage_event(*, source: str, service: str, session_id: str, customer_id: str, workflow_id: str, phase: str,
-                provider: str, item: str, start: float, end: float, quantity: float, price,
-                billed_quantity: float | None = None, task: str = "", tokens: dict | None = None,
+                provider: str, item: str, start: float, end: float, quantity: float, task: str = "",
+                tokens: dict | None = None, provider_reported_cost_usd: float | None = None,
                 event_id: str | None = None) -> dict:
-    """One metering event. ``start`` / ``end`` are wall-clock epoch seconds (time.time()); ``price``
-    is the rate card's Price for the quantity (its cost, how it was priced, the card's version). The
-    unit is the class's (UNIT_OF): a caller cannot pick another. Raises MeteringEventError when the
-    event would not meet the format."""
+    """One metering event. ``start`` / ``end`` are wall-clock epoch seconds (time.time()). The unit
+    is the class's (UNIT_OF): a caller cannot pick another. Raises MeteringEventError when the event
+    would not meet the format."""
     if service not in SERVICES:
         raise MeteringEventError(f"unknown metered service {service!r} (one of {SERVICES})")
     event = {
@@ -125,12 +125,9 @@ def usage_event(*, source: str, service: str, session_id: str, customer_id: str,
             "duration_ms": int(round((end - start) * 1000)),
             "quantity": quantity,
             "unit": UNIT_OF[service],
-            "billed_quantity": quantity if billed_quantity is None else billed_quantity,
             "tokens": tokens,
-            "cost_usd": round(float(price.cost_usd), 8),
-            "currency": CURRENCY,
-            "pricing": price.pricing,
-            "rate_card": price.version,
+            "provider_reported_cost_usd": (None if provider_reported_cost_usd is None
+                                           else float(provider_reported_cost_usd)),
         },
     }
     validate(event)
@@ -139,7 +136,7 @@ def usage_event(*, source: str, service: str, session_id: str, customer_id: str,
 
 def validate(event: dict) -> None:
     """Raise MeteringEventError unless ``event`` meets the format above (the same rules as
-    metering_event.v1.schema.json, checked without a schema library at write time)."""
+    metering_event.v2.schema.json, checked without a schema library at write time)."""
     for key in ("specversion", "id", "source", "type", "subject", "time", "datacontenttype", "dataschema", "data"):
         if key not in event:
             raise MeteringEventError(f"metering event without {key!r}")
@@ -161,7 +158,7 @@ def validate(event: dict) -> None:
         raise MeteringEventError("metering event without a provider or an item")
     if event["subject"] != data["customer_id"]:
         raise MeteringEventError("metering event subject is not its customer")
-    for key in ("quantity", "billed_quantity", "cost_usd", "duration_ms"):
+    for key in ("quantity", "duration_ms"):
         value = data[key]
         if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
             raise MeteringEventError(f"metering event {key} must be a finite number >= 0, got {value!r}")
@@ -175,8 +172,10 @@ def validate(event: dict) -> None:
             raise MeteringEventError(f"tokens split must be input / cached_input / output, got {sorted(split)}")
         if data["quantity"] != split["input"] + split["output"]:
             raise MeteringEventError("an llm event's quantity is its input + output tokens")
-    if data["currency"] != CURRENCY:
-        raise MeteringEventError(f"metering event currency {data['currency']!r}")
+    reported = data["provider_reported_cost_usd"]
+    if reported is not None and (not isinstance(reported, (int, float)) or isinstance(reported, bool)
+                                 or not math.isfinite(reported) or reported < 0):
+        raise MeteringEventError(f"provider_reported_cost_usd must be null or a finite number >= 0, got {reported!r}")
 
 
 class MeteringLog:

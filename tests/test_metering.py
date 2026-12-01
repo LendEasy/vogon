@@ -1,13 +1,14 @@
-"""The gateway meters what a call spends, priced from the rate card, into the one metering log.
+"""The gateway meters what a call USES into the one metering log, and never prices it.
 
-One event per metered quantity (vogon/gateway/metering/events.py: a CloudEvents 1.0 line), each with
-the call, the customer, the provider, the interval it was used over, the quantity in its class's
-unit, and its cost — and, from the same price, the metrics rows the dashboard sums:
+One event per metered quantity (vogon/gateway/metering/events.py: a CloudEvents 1.0 line), each
+with the call, the customer, the provider, the interval it was used over and the quantity in its
+class's unit; the application's billing worker prices a call's events after it ends:
 - speech-to-text: the seconds of audio actually streamed (bytes sent over the encoding's rate);
 - text-to-speech: the characters of every synthesis request, a retry included;
-- phone: Twilio's own CallDuration on the completed status (seconds, billed in whole minutes); the
-  media stream's window from the transport; a transfer's agent leg and conference participants;
-- the gateway's own model calls: the barge judge (totalled), the front model and line detector.
+- phone: Twilio's own CallDuration on the completed status, in seconds; the media stream's window
+  from the transport; a transfer's agent leg and conference participants;
+- the gateway's own model calls: the barge judge and the front model's generation (totalled), the
+  front model's move and the line detector (per call, with the cost OpenRouter reported).
 """
 from __future__ import annotations
 
@@ -22,44 +23,25 @@ from test_driver_end_call import _run
 from vogon.gateway import metering
 from vogon.gateway.jev import DecisionTrace
 from vogon.gateway.metering import events
-from vogon.gateway.metering.rate_card import API, RATE_CARD, UNPRICED
 from vogon.gateway.pipeline.stt import STTSession
 from vogon.gateway.pipeline.tts import TTSClient
-from vogon.gateway.transport import barge_judge
+from vogon.gateway.transport import barge_judge, front_source
 from vogon.gateway_service import routes
 from vogon.gateway_service.escalation.voice import LineRenders
 from vogon_contract import EscalationOrder, ProcessEventsResponse
 
 SESSION = metering.Session(session_id="call-1", customer_id="acme", workflow_id="acme/collections")
 T0 = 1_764_590_000.0          # a wall-clock instant (2025-12-01)
-
-
-class _Sink:
-    def __init__(self):
-        self.rows = []
-
-    def emit(self, metric, workflow_id, value, **tags):
-        self.rows.append((metric, workflow_id, value, tags))
-
-
-@pytest.fixture()
-def sink(monkeypatch):
-    fake = _Sink()
-    monkeypatch.setattr(metering, "metrics_sink", fake)
-    return fake
+PRICED_KEYS = ("cost_usd", "pricing", "rate_card", "billed_quantity", "currency")
 
 
 def _events(path):
     return events.read(path)
 
 
-def test_the_gateway_reads_its_packaged_card():
-    assert metering.rate_card().version == "2026-12-01"
-
-
 # ── the event format ────────────────────────────────────────────────────────────────────────
 
-def test_every_event_meets_the_published_schema(sink, metering_log_file):
+def test_every_event_meets_the_published_schema_and_carries_no_price(metering_log_file):
     jsonschema = pytest.importorskip("jsonschema")
     schema = json.loads(events.SCHEMA_FILE.read_text())
     metering.meter_call(SESSION, {
@@ -73,9 +55,11 @@ def test_every_event_meets_the_published_schema(sink, metering_log_file):
     assert {e["type"] for e in written} == {"metering.stt", "metering.tts", "metering.llm", "metering.telephony"}
     for event in written:
         jsonschema.validate(event, schema)
+        assert event["dataschema"] == "metering_event.v2.schema.json"
+        assert not any(key in event["data"] for key in PRICED_KEYS), "pricing is billing's, not the gateway's"
 
 
-def test_an_event_says_whose_usage_it_is_and_when(sink, metering_log_file):
+def test_an_event_says_whose_usage_it_is_and_when(metering_log_file):
     metering.meter_stt(SESSION, model="flux-general-en", seconds=215.0, start=T0, end=T0 + 216.5)
     (event,) = _events(metering_log_file)
     data = event["data"]
@@ -86,19 +70,17 @@ def test_an_event_says_whose_usage_it_is_and_when(sink, metering_log_file):
     assert data["start_time"] == events._rfc3339(T0) and data["end_time"] == events._rfc3339(T0 + 216.5)
     assert data["start_time"].endswith("Z") and data["end_time"][-5:] == ".500Z"
     assert data["duration_ms"] == 216_500 and event["time"] == data["end_time"]
-    assert (data["quantity"], data["unit"], data["billed_quantity"]) == (215.0, "s", 215.0)
-    assert data["cost_usd"] == pytest.approx(215 / 60 * 0.0065) and data["rate_card"] == "2026-12-01"
+    assert (data["quantity"], data["unit"], data["provider_reported_cost_usd"]) == (215.0, "s", None)
 
 
 def test_a_malformed_event_is_refused_not_written(metering_log_file):
-    price = metering.rate_card().audio_seconds("deepgram", "flux-general-en", 1.0)
     with pytest.raises(events.MeteringEventError):
         events.usage_event(source="voice-gateway", service="stt", session_id="c", customer_id="acme", workflow_id="w",
                            phase="live", provider="deepgram", item="flux-general-en", start=T0, end=T0 - 1,
-                           quantity=1.0, price=price)
+                           quantity=1.0)
     with pytest.raises(events.MeteringEventError):
         events.usage_event(source="voice-gateway", service="fax", session_id="c", customer_id="acme", workflow_id="w",
-                           phase="live", provider="deepgram", item="x", start=T0, end=T0, quantity=1.0, price=price)
+                           phase="live", provider="deepgram", item="x", start=T0, end=T0, quantity=1.0)
     assert not metering_log_file.exists()
 
 
@@ -153,35 +135,22 @@ def test_tts_counts_the_characters_of_every_request_retries_included():
 
 # ── what the driver writes at call end ──────────────────────────────────────────────────────
 
-def test_a_calls_usage_becomes_priced_events_and_rows(sink, metering_log_file):
-    prices = metering.meter_call(SESSION, {
+def test_a_calls_usage_becomes_events_of_that_call(metering_log_file):
+    metering.meter_call(SESSION, {
         "stt": {"provider": "deepgram", "model": "flux-general-en", "seconds": 215.0},
         "tts": {"provider": "deepgram", "voice": "aura-2-thalia-en", "characters": 2354},
         "media_stream": {"seconds": 215.0, "started_at": T0 + 1, "ended_at": T0 + 216.0},
     }, start=T0, end=T0 + 216.0)
-    assert [round(p.cost_usd, 4) for p in prices] == [0.0233, 0.0706, 0.0176]
     by_service = {e["data"]["service"]: e["data"] for e in _events(metering_log_file)}
     assert by_service["stt"]["quantity"] == 215.0 and by_service["stt"]["unit"] == "s"
     assert by_service["tts"]["quantity"] == 2354 and by_service["tts"]["unit"] == "{character}"
     stream = by_service["telephony"]
-    assert (stream["item"], stream["quantity"], stream["billed_quantity"], stream["unit"]) == \
-        ("media_stream_minute", 215.0, 240.0, "s")
+    assert (stream["item"], stream["quantity"], stream["unit"]) == ("media_stream_minute", 215.0, "s")
     assert stream["duration_ms"] == 215_000                        # the stream's own window
     assert by_service["stt"]["duration_ms"] == 216_000             # the call's window
-    assert {d["pricing"] for d in by_service.values()} == {RATE_CARD}
-    # the dashboard's rows carry the same figures, from the same price
-    costs = [(row[3]["service"], row[2]) for row in sink.rows if row[0] == "usage_cost_usd"]
-    assert costs == [("stt", prices[0].cost_usd), ("tts", prices[1].cost_usd), ("telephony", prices[2].cost_usd)]
 
 
-def test_a_voice_with_no_entry_is_written_unpriced_and_logged(sink, metering_log_file, caplog):
-    price = metering.meter_tts(SESSION, voice="orpheus-1", characters=100, start=T0, end=T0)
-    assert price.pricing == UNPRICED and price.cost_usd == 0.0
-    (event,) = _events(metering_log_file)
-    assert event["data"]["pricing"] == UNPRICED and "unpriced tts usage" in caplog.text
-
-
-def test_the_barge_judges_calls_are_metered_as_model_calls(sink, metering_log_file):
+def test_the_barge_judges_calls_are_metered_as_model_calls(metering_log_file):
     usage = barge_judge.JudgeUsage()
     response = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content='{"verdict": "yield"}'))],
@@ -195,32 +164,48 @@ def test_the_barge_judges_calls_are_metered_as_model_calls(sink, metering_log_fi
     finally:
         barge_judge._client = original
     assert (usage.calls, usage.input_tokens, usage.output_tokens) == (2, 1400, 240)
-    (price,) = metering.meter_call(SESSION, {"llm": [{
+    metering.meter_call(SESSION, {"llm": [{
         "provider": "cerebras", "model": "gpt-oss-120b", "tag": "barge_judge", "calls": usage.calls,
         "input_tokens": usage.input_tokens, "cached_tokens": usage.cached_tokens,
         "output_tokens": usage.output_tokens}]}, start=T0, end=T0 + 60)
-    assert price.cost_usd == pytest.approx((1400 * 0.35 + 240 * 0.75) / 1e6)
     (event,) = _events(metering_log_file)
     assert event["type"] == "metering.llm" and event["data"]["task"] == "barge_judge"
     assert event["data"]["tokens"] == {"input": 1400, "cached_input": 0, "output": 240}
     assert (event["data"]["quantity"], event["data"]["unit"]) == (1640, "{token}")
-    cost_rows = [row for row in sink.rows if row[0] == "llm_cost_usd"]
-    assert len(cost_rows) == 1 and cost_rows[0][3]["call_type"] == "barge_judge"
-    assert cost_rows[0][3]["rate_card"] == "2026-12-01"
 
 
-def test_the_gateways_own_decisions_calls_are_metered_at_the_apis_cost(sink, metering_log_file):
+def test_the_front_models_own_generation_calls_are_counted(monkeypatch):
+    """The front model's Cerebras generation (_generate_llm) reports its tokens to the source's
+    usage, which the driver meters at teardown as model calls tagged front_generate."""
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content='{"say": "One moment."}'))],
+        usage=SimpleNamespace(prompt_tokens=1500, completion_tokens=30,
+                              prompt_tokens_details=SimpleNamespace(cached_tokens=1200)))
+
+    async def _create(**kwargs):
+        return response
+    monkeypatch.setattr(front_source, "_cerebras",
+                        lambda: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create))))
+    source = front_source.FrontModelSource(front_source.FrontConfig("prompt", {"hold": ["One moment."]}, []),
+                                           agent_name="Maya", lender_name="")
+    assert asyncio.run(source._generate_llm("What's my rate?")) == "One moment."
+    asyncio.run(source._generate_llm("And the fee?"))
+    assert (source.usage.calls, source.usage.input_tokens, source.usage.cached_tokens,
+            source.usage.output_tokens) == (2, 3000, 2400, 60)
+
+
+def test_the_gateways_own_decisions_calls_carry_the_cost_openrouter_reported(metering_log_file):
     record = DecisionTrace(tag="front_move", system_prompt="{}", messages=[], response="{}",
                            model="typesafe/jev", latency_ms=420.0, input_tokens=900, output_tokens=12,
                            cost_usd=0.00031, ts=T0 + 30)
-    price = metering.record_decision_call(SESSION, record)
-    assert (price.pricing, price.cost_usd) == (API, pytest.approx(0.00031))
+    metering.record_decision_call(SESSION, record)
     (event,) = _events(metering_log_file)
     assert (event["data"]["provider"], event["data"]["task"], event["data"]["duration_ms"]) == \
         ("openrouter", "front_move", 420)
+    assert event["data"]["provider_reported_cost_usd"] == pytest.approx(0.00031)
     failed = DecisionTrace(tag="front_move", system_prompt="{}", messages=[], response="", model="typesafe/jev",
                            latency_ms=3000.0, error="TimeoutError: ")
-    metering.record_decision_call(SESSION, failed)            # no usage returned: no event
+    assert metering.record_decision_call(SESSION, failed) is None     # no usage returned: no event
     assert len(_events(metering_log_file)) == 1
 
 
@@ -241,7 +226,7 @@ def test_the_transfer_lines_count_their_characters():
 
 # ── the phone legs, from Twilio's callbacks ─────────────────────────────────────────────────
 
-def test_a_completed_call_is_metered_from_twilios_call_duration(sink, metering_log_file, monkeypatch):
+def test_a_completed_call_is_metered_from_twilios_call_duration(metering_log_file, monkeypatch):
     monkeypatch.setattr(routes.time, "time", lambda: T0 + 300)
     rec = SimpleNamespace(tenant="acme", route="collections", call_id="call-9")
     routes._meter_call_leg(rec, {"CallStatus": "completed", "CallDuration": "215", "Direction": "outbound-api"})
@@ -249,13 +234,13 @@ def test_a_completed_call_is_metered_from_twilios_call_duration(sink, metering_l
     outbound, inbound = (e["data"] for e in _events(metering_log_file))
     assert (outbound["session_id"], outbound["customer_id"], outbound["workflow_id"]) == \
         ("call-9", "acme", "acme/collections")
-    assert (outbound["item"], outbound["quantity"], outbound["billed_quantity"]) == ("outbound_minute", 215.0, 240.0)
+    # the seconds Twilio reported; billing rounds them to whole minutes when it prices the leg
+    assert (outbound["item"], outbound["quantity"], outbound["unit"]) == ("outbound_minute", 215.0, "s")
     assert outbound["duration_ms"] == 215_000 and outbound["end_time"] == events._rfc3339(T0 + 300)
-    assert outbound["cost_usd"] == pytest.approx(4 * 0.014)
-    assert (inbound["item"], inbound["billed_quantity"]) == ("inbound_local_minute", 60.0)
+    assert (inbound["item"], inbound["quantity"]) == ("inbound_local_minute", 30.0)
 
 
-def test_a_transfer_meters_the_agent_leg_and_both_conference_participants(sink, metering_log_file, monkeypatch):
+def test_a_transfer_meters_the_agent_leg_and_both_conference_participants(metering_log_file, monkeypatch):
     rec = SimpleNamespace(tenant="acme", route="", call_id="call-9")
 
     class _Store:
@@ -271,23 +256,23 @@ def test_a_transfer_meters_the_agent_leg_and_both_conference_participants(sink, 
     monkeypatch.setattr(routes, "get_transfer", _get)
     asyncio.run(routes._meter_agent_leg("CA-caller", {"CallStatus": "completed", "CallDuration": "125",
                                                       "CallSid": "CA-agent"}))
-    items = [(e["data"]["item"], e["data"]["billed_quantity"], e["data"]["duration_ms"])
+    items = [(e["data"]["item"], e["data"]["quantity"], e["data"]["duration_ms"])
              for e in _events(metering_log_file)]
-    assert items == [("outbound_minute", 180.0, 125_000), ("conference_participant_minute", 180.0, 150_000),
-                     ("conference_participant_minute", 120.0, 100_000)]
+    assert items == [("outbound_minute", 125.0, 125_000), ("conference_participant_minute", 150.0, 150_000),
+                     ("conference_participant_minute", 100.0, 100_000)]
     assert {e["subject"] for e in _events(metering_log_file)} == {"acme"}
 
 
-def test_an_agent_leg_still_ringing_is_not_metered(sink, metering_log_file):
+def test_an_agent_leg_still_ringing_is_not_metered(metering_log_file):
     asyncio.run(routes._meter_agent_leg("CA-caller", {"CallStatus": "ringing"}))
     assert _events(metering_log_file) == []
 
 
 # ── end to end: a call's teardown writes the events ─────────────────────────────────────────
 
-def test_a_calls_teardown_writes_its_usage_events(sink, metering_log_file, monkeypatch):
+def test_a_calls_teardown_writes_its_usage_events(metering_log_file, monkeypatch):
     """A whole call through the real driver (the end-call harness): after the transport closes,
-    its metered usage is priced and written under the call's id, customer and metrics label."""
+    its metered usage is written under the call's id, customer and metrics label."""
 
     monkeypatch.setattr(MockVoiceTransport, "metered_usage", lambda self: {
         "stt": {"provider": "deepgram", "model": "flux-general-en", "seconds": 61.0},
@@ -297,7 +282,7 @@ def test_a_calls_teardown_writes_its_usage_events(sink, metering_log_file, monke
     written = {e["data"]["service"]: e for e in _events(metering_log_file)}
     assert set(written) == {"stt", "tts", "telephony"}
     assert {e["data"]["session_id"] for e in written.values()} == {"end-call-1"}
-    assert written["telephony"]["data"]["billed_quantity"] == 120.0     # 61 s of media stream bills 2 minutes
-    assert written["tts"]["data"]["cost_usd"] == pytest.approx(0.015)
+    assert written["telephony"]["data"]["quantity"] == 61.0
+    assert written["tts"]["data"]["quantity"] == 500
     stt = written["stt"]["data"]
     assert stt["end_time"] >= stt["start_time"] and stt["duration_ms"] >= 0

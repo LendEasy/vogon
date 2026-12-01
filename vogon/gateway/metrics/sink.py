@@ -101,23 +101,17 @@ class MetricsSink:
         input_tokens: int,
         output_tokens: int,
         cached_tokens: int = 0,
-        cost_usd: float = 0.0,
-        pricing: str = "rate",
         extra_tags: dict | None = None,
     ) -> None:
-        # pricing: "rate" — the tokens are Cerebras tokens and the dashboard
-        # re-prices them at the published rates; "api" — the provider
-        # reported the cost itself (a Jev decisions call) and the stored
-        # figure is the truth: its tokens are not Cerebras tokens.
+        # Latency and tokens only: what a call costs is priced after it ends by the billing worker,
+        # from the call's metering events (vogon/gateway/metering writes the usage).
         # extra_tags: what the call was doing (task, task_kind, decider, model, status —
-        # app/services/decision_metrics.py)
-        tags = dict(agent_id=agent_id, call_type=call_type, instance_id=instance_id,
-                    pricing=pricing, **(extra_tags or {}))
+        # vogon/gateway/metrics/decisions.py)
+        tags = dict(agent_id=agent_id, call_type=call_type, instance_id=instance_id, **(extra_tags or {}))
         self.emit("llm_latency_ms",    workflow_id, latency_ms,            **tags)
         self.emit("llm_input_tokens",  workflow_id, float(input_tokens),   **tags)
         self.emit("llm_output_tokens", workflow_id, float(output_tokens),  **tags)
         self.emit("llm_cached_tokens", workflow_id, float(cached_tokens),  **tags)
-        self.emit("llm_cost_usd",      workflow_id, cost_usd,              **tags)
 
     def emit_llm_failure(self, workflow_id: str, latency_ms: float, **tags) -> None:
         """A model call that failed for good: timed (the turn waited), not metered — it has no

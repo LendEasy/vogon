@@ -46,5 +46,5 @@ def test_the_gateways_decisions_are_emitted_and_other_tags_are_ignored(monkeypat
     assert {label for _metric, label, _tags in emitted} == {"collections-demo/collections_ladders"}
     metered = events.read(metering_log_file)
     assert [e["data"]["task"] for e in metered] == ["front_move", "line_detector"]
-    assert {(e["data"]["session_id"], e["subject"], e["data"]["pricing"]) for e in metered} == \
-        {("call-1", "collections-demo", "api")}
+    assert {(e["data"]["session_id"], e["subject"], e["data"]["provider_reported_cost_usd"]) for e in metered} == \
+        {("call-1", "collections-demo", 0.00009)}

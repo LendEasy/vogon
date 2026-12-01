@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "metering_event.v2.schema.json",
+  "title": "Metering event",
+  "description": "One metered quantity of a paid service, as USED (no price: billing prices it after the call): a CloudEvents 1.0 event (JSON format) whose data is the measurement. Written one per line to the metering log (events.py). The voice gateway ships an identical copy.",
+  "type": "object",
+  "required": [
+    "specversion",
+    "id",
+    "source",
+    "type",
+    "subject",
+    "time",
+    "datacontenttype",
+    "dataschema",
+    "data"
+  ],
+  "properties": {
+    "specversion": {
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "type": {
+      "enum": [
+        "metering.llm",
+        "metering.stt",
+        "metering.tts",
+        "metering.telephony"
+      ]
+    },
+    "subject": {
+      "type": "string",
+      "description": "the customer billed (data.customer_id)"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "datacontenttype": {
+      "const": "application/json"
+    },
+    "dataschema": {
+      "const": "metering_event.v2.schema.json"
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "customer_id",
+        "workflow_id",
+        "phase",
+        "service",
+        "provider",
+        "item",
+        "task",
+        "start_time",
+        "end_time",
+        "duration_ms",
+        "quantity",
+        "unit",
+        "tokens",
+        "provider_reported_cost_usd"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "customer_id": {
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "string"
+        },
+        "phase": {
+          "enum": [
+            "live",
+            "post_call"
+          ]
+        },
+        "service": {
+          "enum": [
+            "llm",
+            "stt",
+            "tts",
+            "telephony"
+          ]
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task": {
+          "type": "string"
+        },
+        "start_time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "end_time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "quantity": {
+          "type": "number",
+          "minimum": 0
+        },
+        "unit": {
+          "enum": [
+            "s",
+            "{token}",
+            "{character}"
+          ]
+        },
+        "tokens": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "input",
+                "cached_input",
+                "output"
+              ],
+              "properties": {
+                "input": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cached_input": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "output": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          ]
+        },
+        "provider_reported_cost_usd": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "the cost the provider itself reported (OpenRouter), as measured; null otherwise"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "service": {
+                "const": "llm"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "{token}"
+              },
+              "tokens": {
+                "type": "object"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "tokens": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "service": {
+                "enum": [
+                  "stt",
+                  "telephony"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "s"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "service": {
+                "const": "tts"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "{character}"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -31,11 +31,6 @@ class GatewaySettings(BaseSettings):
     deepgram_api_key: str = ""
     deepgram_stt_model: str = "flux-general-en"
     deepgram_tts_model: str = "aura-2-thalia-en"
-    # What each paid service charges: the versioned rate card the gateway prices its usage with
-    # (speech-to-text minutes, text-to-speech characters, phone minutes, its own model calls).
-    # RATE_CARDS_PATH may name a copy elsewhere (e.g. under /etc); empty (the default) is the copy
-    # that ships in the package, beside the loader.
-    rate_cards_path: str = ""
     # The one metering log every metered event is appended to (vogon/gateway/metering/events.py:
     # CloudEvents lines). Empty (the default) is {storage_base_path}/metering/metering.jsonl.
     metering_log_path: str = ""

@@ -27,6 +27,7 @@ from cerebras.cloud.sdk import AsyncCerebras
 
 from vogon.gateway.settings import settings
 from vogon.gateway.transport import front_moves
+from vogon.gateway.transport.barge_judge import JudgeUsage
 from vogon.gateway.transport.front_guard import BEAT_MAX_WORDS, guard, lint_pool
 from vogon.gateway.transport.front_pick import NO_BEAT_SILENCES, REPEAT, SILENCE, Pick, pick
 
@@ -158,6 +159,10 @@ class FrontModelSource:
         self._last_beat: dict[str, str] = {}
         self._last_line_t = 0.0
         self._n = 0
+        # What the front model's own Cerebras calls spent over the call (_generate_llm): read at
+        # teardown and metered as model calls (vogon/gateway/metering). A request cut off by its
+        # timeout or cancelled returns no usage, so it is not counted.
+        self.usage = JudgeUsage()
         self._distress_latch = False    # distress is STICKY for the rest of the turn
         self._deliberate_silence = False  # distress or a goodbye: no beat this turn
         self.metrics: dict[str, int] = {}
@@ -452,6 +457,12 @@ class FrontModelSource:
                 response_format={"type": "json_object"},
                 extra_body=extra,
             )
+            usage = getattr(resp, "usage", None)
+            if usage is not None:
+                details = getattr(usage, "prompt_tokens_details", None)
+                self.usage.add(int(getattr(usage, "prompt_tokens", 0) or 0),
+                               int(getattr(details, "cached_tokens", 0) or 0),
+                               int(getattr(usage, "completion_tokens", 0) or 0))
             raw = resp.choices[0].message.content or ""
             obj = json.loads(raw) if raw else {}
             text = (obj.get("say") or "").strip() if isinstance(obj, dict) else ""

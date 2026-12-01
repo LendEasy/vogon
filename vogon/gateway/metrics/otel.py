@@ -71,9 +71,6 @@ METRICS: dict[str, MetricSpec] = {
     "llm_tokens_total_output": MetricSpec(_PREFIX + "gen_ai.client.tokens", "{token}", SUM,
                                           attributes={"gen_ai.token.type": "output"}),
     "llm_cost_total_usd": MetricSpec(_PREFIX + "gen_ai.client.cost.total", "{USD}", SUM),
-    # paid services other than model calls (speech-to-text, text-to-speech, phone minutes)
-    "usage_quantity": MetricSpec(_PREFIX + "usage.quantity", "1", SUM),
-    "usage_cost_usd": MetricSpec(_PREFIX + "usage.cost", "{USD}", SUM),
     # decisions
     "decision_outcome": MetricSpec(_PREFIX + "decision.outcomes", "{answer}", SUM),
     # calls
@@ -94,7 +91,6 @@ ATTRIBUTES: dict[str, str] = {
     "agent_id": _PREFIX + "agent.id",
     "call_type": _PREFIX + "llm.tag",
     "pricing": _PREFIX + "gen_ai.pricing",
-    "rate_card": _PREFIX + "rate_card.version",
     "end_reason": _PREFIX + "call.end_reason",
     "outcome": _PREFIX + "outcome",
     "error_type": "error.type",
