@@ -13,6 +13,7 @@ as they are). The envelope:
     id               unique per event (a uuid): a consumer de-duplicates on it
     source           the service that measured it ("data-plane", "post-call-worker", "voice-gateway")
     type             the class of usage: "metering.llm" | "metering.stt" | "metering.tts" | "metering.telephony"
+                     | "metering.messaging"
     subject          the customer the usage belongs to (OpenMeter's convention for `subject`)
     time             when the usage ended (RFC 3339, UTC)
     datacontenttype  "application/json"
@@ -25,9 +26,10 @@ as they are). The envelope:
     customer_id      the account (the application's owner_id = the gateway's tenant)
     workflow_id      the metrics scope the call ran under
     phase            "live" (during the call) | "post_call" (the worker's jobs after it)
-    service          llm | stt | tts | telephony (the type's last part)
+    service          llm | stt | tts | telephony | messaging (the type's last part)
     provider         whose service was used (fireworks, cerebras, openai, openrouter, deepgram, twilio, ...)
-    item             what was used: the model, the voice, or the phone item (outbound_minute, ...)
+    item             what was used: the model, the voice, the phone item (outbound_minute, ...) or the
+                     message item (sms_outbound)
     task             what it was for (the model call's tag: summary, review_rank, barge_judge, ...); "" when one thing
     start_time       when the usage began (RFC 3339, UTC)
     end_time         when it ended
@@ -42,7 +44,8 @@ as they are). The envelope:
                      it for a provider the rate card prices by its API.
 
 Units (UCUM codes, as OpenTelemetry writes them): seconds of time "s" (audio streamed, phone legs,
-media streams, conference participants), "{token}", "{character}". Durations are milliseconds.
+media streams, conference participants), "{token}", "{character}", "{segment}" (a text message's
+segments, as the provider counts them: what an SMS is billed by). Durations are milliseconds.
 
 ONE FILE. Every process appends to the same file (MeteringLog): each event is a single os.write of
 one complete line on a descriptor opened O_APPEND, which the kernel serializes on a local file
@@ -68,17 +71,17 @@ DATA_CONTENT_TYPE = "application/json"
 METERING_SCHEMA = "metering_event.v2.schema.json"
 SCHEMA_FILE = Path(__file__).resolve().parent / "metering_event.v2.schema.json"
 
-LLM, STT, TTS, TELEPHONY = "llm", "stt", "tts", "telephony"
-SERVICES = (LLM, STT, TTS, TELEPHONY)
+LLM, STT, TTS, TELEPHONY, MESSAGING = "llm", "stt", "tts", "telephony", "messaging"
+SERVICES = (LLM, STT, TTS, TELEPHONY, MESSAGING)
 TYPE_PREFIX = "metering."
 
 LIVE, POST_CALL = "live", "post_call"
 PHASES = (LIVE, POST_CALL)
 
-SECONDS, TOKENS, CHARACTERS = "s", "{token}", "{character}"
-UNITS = (SECONDS, TOKENS, CHARACTERS)
+SECONDS, TOKENS, CHARACTERS, SEGMENTS = "s", "{token}", "{character}", "{segment}"
+UNITS = (SECONDS, TOKENS, CHARACTERS, SEGMENTS)
 # the one unit each class measures in
-UNIT_OF = {LLM: TOKENS, STT: SECONDS, TTS: CHARACTERS, TELEPHONY: SECONDS}
+UNIT_OF = {LLM: TOKENS, STT: SECONDS, TTS: CHARACTERS, TELEPHONY: SECONDS, MESSAGING: SEGMENTS}
 
 DATA_FIELDS = ("session_id", "customer_id", "workflow_id", "phase", "service", "provider", "item", "task",
                "start_time", "end_time", "duration_ms", "quantity", "unit", "tokens", "provider_reported_cost_usd")

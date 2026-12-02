@@ -32,7 +32,8 @@
         "metering.llm",
         "metering.stt",
         "metering.tts",
-        "metering.telephony"
+        "metering.telephony",
+        "metering.messaging"
       ]
     },
     "subject": {
@@ -91,7 +92,8 @@
             "llm",
             "stt",
             "tts",
-            "telephony"
+            "telephony",
+            "messaging"
           ]
         },
         "provider": {
@@ -125,7 +127,8 @@
           "enum": [
             "s",
             "{token}",
-            "{character}"
+            "{character}",
+            "{segment}"
           ]
         },
         "tokens": {
@@ -229,6 +232,22 @@
             "properties": {
               "unit": {
                 "const": "{character}"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "service": {
+                "const": "messaging"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "{segment}"
               }
             }
           }
